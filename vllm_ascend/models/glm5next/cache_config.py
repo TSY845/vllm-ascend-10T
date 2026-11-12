@@ -20,12 +20,14 @@ from vllm.v1.core.kv_cache_planning import (
     create_kv_cache_group_specs,
 )
 from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 
@@ -228,6 +230,9 @@ def _get_glm5_next_cache_layout(
         if isinstance(group_spec, MambaSpec):
             mamba_groups.append(group)
             continue
+        if isinstance(group_spec, (FullAttentionSpec, SlidingWindowSpec)) and not _is_glm5_next_spec(group_spec):
+            draft_groups.append(group)
+            continue
         if not isinstance(group_spec, UniformTypeKVCacheSpecs):
             if not _is_glm5_next_spec(group_spec):
                 draft_groups.append(group)
@@ -381,15 +386,33 @@ def get_glm5_next_kv_cache_groups(
 
     _align_glm5_next_cache_specs(kv_cache_spec)
     mamba_specs = {name: spec for name, spec in kv_cache_spec.items() if isinstance(spec, MambaSpec)}
-    attention_specs = {name: spec for name, spec in kv_cache_spec.items() if not isinstance(spec, MambaSpec)}
+    attention_specs = {name: spec for name, spec in kv_cache_spec.items() if _is_glm5_next_spec(spec)}
     groups = _create_glm5_next_attention_groups(attention_specs)
+    # External DSpark drafts own ordinary attention caches, not compressed
+    # GLM main/indexer/tail pages. Preserve their native block size and dtype.
+    draft_groups: list[KVCacheGroupSpec] = []
+    for name, spec in kv_cache_spec.items():
+        if name in attention_specs or name in mamba_specs:
+            continue
+        if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
+            raise ValueError("GLM-Next only supports full or sliding-attention caches for external drafts.")
+        for group in draft_groups:
+            if group.kv_cache_spec == spec:
+                group.layer_names.append(name)
+                break
+        else:
+            draft_groups.append(KVCacheGroupSpec([name], spec))
     if not mamba_specs:
         # The standalone MTP runner has the same attention/tail pairing but
         # no recurrent groups.
-        return groups
+        return groups + draft_groups
 
-    grouped_names = _group_glm5_next_mamba_layer_names(kv_cache_spec, mamba_specs)
+    native_specs = {
+        name: spec for name, spec in kv_cache_spec.items() if name in attention_specs or name in mamba_specs
+    }
+    grouped_names = _group_glm5_next_mamba_layer_names(native_specs, mamba_specs)
     groups.extend(_create_mamba_groups(mamba_specs, grouped_names))
+    groups.extend(draft_groups)
     return groups
 
 
@@ -465,6 +488,13 @@ def get_glm5_next_kv_cache_config(
                 layout.small_page_size,
             )
         )
+
+    # Draft scheduler groups draw independent block IDs from the global pool.
+    # Give every draft layer its own backing tensor; none aliases target KV.
+    for group in layout.draft_groups:
+        page_size = group.kv_cache_spec.page_size_bytes
+        for name in group.layer_names:
+            tensors.append(make_tensor(page_size * num_blocks, [name], page_size))
 
     return KVCacheConfig(
         num_blocks=num_blocks,

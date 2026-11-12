@@ -522,6 +522,7 @@ class FlashMLAMetadataBuilder:
         adapter: Any | None = None,
         *,
         max_query_len: int | None = None,
+        rope_getter: Callable | None = None,
     ):
         self.dcp_size = getattr(impl, "dcp_size", 1)
         self.dcp_rank = getattr(impl, "dcp_rank", 0)
@@ -573,6 +574,8 @@ class FlashMLAMetadataBuilder:
         self.dtype = impl.dtype
         self.rope_dtype = getattr(getattr(impl.vllm_config, "model_config", None), "dtype", impl.dtype)
         self.use_rope = impl.use_mla_rope
+        # Draft RoPE can differ from the target process-global tables.
+        self.rope_getter = rope_getter or get_cos_and_sin_mla
         self.max_num_reqs = max_num_reqs
         self.quant_max_cache_len = impl.vllm_config.model_config.max_model_len if impl.use_quant_flashmla else None
         # Use the parent's stable decode/speculative capacity for every graph
@@ -800,7 +803,7 @@ class FlashMLAMetadataBuilder:
             flash.positions[: positions.numel()].copy_(positions)
             if self.use_rope:
                 assert flash.cos is not None and flash.sin is not None
-                cos, sin = get_cos_and_sin_mla(flash.positions)
+                cos, sin = self.rope_getter(flash.positions)
                 flash.cos.copy_(cos)
                 flash.sin.copy_(sin)
             self._refresh_schedule(flash, flash.cache_lens, flash.cu, flash.used_q)

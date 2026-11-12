@@ -347,7 +347,7 @@ def test_prolog_tile_size_is_independent_of_writer_pages(page_size, use_flashmla
     torch.testing.assert_close(passed["cache_index"], slots)
 
 
-@pytest.mark.parametrize("page_size", [128, 1536])
+@pytest.mark.parametrize("page_size", [128, 1536, 8960])
 def test_flashmla_writer_workspace_preserves_addresses_and_rejects_overflow(page_size):
     scope = {"torch": torch, "cdiv": lambda x, y: (x + y - 1) // y}
     impl = SimpleNamespace(
