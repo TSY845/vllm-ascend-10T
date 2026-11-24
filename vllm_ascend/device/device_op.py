@@ -25,6 +25,7 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend import envs
 from vllm_ascend.device import utils as device_utils
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device.paged_mla_cache_read import try_load_strided_mla_cache
@@ -42,6 +43,16 @@ ACL_HOST_REG_PINNED = 0x10000000
 INT64_MAX = torch.iinfo(torch.int64).max
 _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
+
+# The queued adapter serves the A5 zero-RoPE FP8 KV ABI. Each KV row
+# contains 512 E4M3FN elements and four FP32 tile scales. The head,
+# page and TopK sizes identify the supported GLM-5.3-Flash adapter.
+_GLM53_QSFA_FEATURES = 512
+_GLM53_QSFA_HEADS = 64
+_GLM53_QSFA_PAGE_SIZE = 128
+_GLM53_QSFA_KV_BYTES = 528
+_GLM53_QSFA_TOPK = 2048
+_GLM53_QSFA_POOL_SIZE = 4
 
 
 if HAS_TRITON:
@@ -720,6 +731,39 @@ class BaseDeviceAdaptor:
             return result[0]
 
     @staticmethod
+    def _supports_glm53_qsfa(query: torch.Tensor, kv: torch.Tensor, page_size: int) -> bool:
+        return bool(
+            envs.VLLM_ASCEND_GLM53_QSFA_LIBRARY
+            and hasattr(torch.ops.x50063558_qsfa, "queued")
+            and get_current_hardware_profile().supports(HardwareCapability.POOL_KEY_INDEXER_FP8)
+            and query.dtype == torch.bfloat16
+            and query.shape[1:] == (_GLM53_QSFA_HEADS, _GLM53_QSFA_FEATURES)
+            and kv.dtype == torch.float8_e4m3fn
+            and kv.shape[1:] == (_GLM53_QSFA_PAGE_SIZE, 1, _GLM53_QSFA_KV_BYTES)
+            and kv.is_contiguous()
+            and page_size == _GLM53_QSFA_PAGE_SIZE
+        )
+
+    @staticmethod
+    def supports_compact_qsfa(query: torch.Tensor, kv: torch.Tensor, page_size: int) -> bool:
+        return BaseDeviceAdaptor._supports_glm53_qsfa(query, kv, page_size) and hasattr(
+            torch.ops.x50063558_qsfa, "pool_key_indexer"
+        )
+
+    @staticmethod
+    def execute_compact_qsfa(query, kv, pool_ids, block_table, query_lengths, kv_lengths, scale, kpool: int = 1):
+        return torch.ops.x50063558_qsfa.queued(
+            query.contiguous(),
+            kv,
+            pool_ids.contiguous(),
+            block_table.contiguous(),
+            query_lengths.contiguous(),
+            kv_lengths.contiguous(),
+            scale,
+            kpool,
+        )
+
+    @staticmethod
     def _execute_kv_quant_sparse_flash_attention_vllm(
         sfa_impl,
         ql_nope: torch.Tensor,
@@ -767,6 +811,27 @@ class BaseDeviceAdaptor:
             rope_head_dim=rope_head_dim,
         )
         use_kimi_path = sfa_impl.is_kimi_k31 or packed_query is not None
+
+        from vllm_ascend.utils import model_uses_kpool_indexer
+
+        if (
+            not use_kimi_path
+            and not return_lse
+            and rope_head_dim == 0
+            and sparse_mode == 3
+            and BaseDeviceAdaptor._supports_glm53_qsfa(query, kv, kwargs["tile_size"])
+            and model_uses_kpool_indexer(sfa_impl.vllm_config.model_config)
+            and topk_indices.shape[-1] in (_GLM53_QSFA_TOPK, _GLM53_QSFA_TOPK + _GLM53_QSFA_POOL_SIZE - 1)
+        ):
+            return torch.ops.x50063558_qsfa.queued(
+                kwargs["query"],
+                kv,
+                topk_indices.contiguous(),
+                block_table.contiguous(),
+                actual_seq_lengths_query.contiguous(),
+                actual_seq_lengths_key.contiguous(),
+                sfa_impl.scale,
+            )
         if use_kimi_path or return_lse or rope_head_dim == 0:
             # Kimi requires the LSE path to trim trailing invalid candidates.
             return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(

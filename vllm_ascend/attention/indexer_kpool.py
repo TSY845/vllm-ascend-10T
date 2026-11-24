@@ -883,7 +883,11 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         k_hidden_states: torch.Tensor,
         indexer_metadata: Any,
         compute_topk: bool = True,
+        *,
+        kpool: int = 1,
     ) -> torch.Tensor | None:
+        if kpool != 1 and (kpool != 4 or self.index_kpool != kpool or not self.enable_sparse_li_c8):
+            raise ValueError("Compact QSFA requires the FP8 four-key pool indexer.")
         if not isinstance(indexer_metadata, AscendIndexerKPoolMetadata):
             raise TypeError("GLM KPool backend requires AscendIndexerKPoolMetadata.")
         context = get_forward_context()
@@ -937,6 +941,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             tail_metadata,
             compute_topk=compute_topk,
             indexer_scale_cache=scale_caches[0] if scale_caches else None,
+            kpool=kpool,
         )
 
     def _init_cann_ops(self) -> None:
@@ -957,10 +962,24 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
                 "the matching CANN ops-transformer operator package and Triton cache/index adapters."
             ) from exc
 
-    def _pool_key_indexer_fp8(self, query: torch.Tensor, *args, k_descale: torch.Tensor, **kwargs):
+    def _pool_key_indexer_fp8(self, query: torch.Tensor, *args, k_descale: torch.Tensor, kpool: int = 1, **kwargs):
         query, q_descale = torch_npu.npu_dynamic_quant(query, dst_type=torch.float8_e4m3fn)
         # Zero rows, including the sentinel, use a unit descale.
         q_descale.masked_fill_(q_descale == 0, 1.0)
+        if kpool == 4:
+            key, weights, pool_tail = args
+            return torch.ops.x50063558_qsfa.pool_key_indexer(
+                query,
+                key,
+                weights,
+                pool_tail,
+                kwargs["actual_seq_q"],
+                kwargs["actual_seq_k"],
+                kwargs["block_table"],
+                q_descale,
+                k_descale,
+                kwargs["topk"],
+            )
         return self._cann_pool_key_indexer(
             query, *args, q_descale=q_descale, k_descale=k_descale, quant_mode=0, **kwargs
         )
@@ -977,11 +996,12 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         *,
         compute_topk: bool,
         indexer_scale_cache: torch.Tensor | None = None,
+        kpool: int = 1,
     ) -> torch.Tensor | None:
         cache_metadata = indexer_metadata.write_metadata or indexer_metadata
         num_tokens = q_values.shape[0] if q_values is not None else indexer_metadata.positions.shape[0]
-        output_width = self.topk_tokens + self.index_kpool - 1
-        if compute_topk and self.topk_indices_buffer is not None:
+        output_width = self.topk_output_width if kpool == 1 else self.topk_tokens // kpool
+        if compute_topk and kpool == 1 and self.topk_indices_buffer is not None:
             if (
                 self.topk_indices_buffer.ndim != 2
                 or self.topk_indices_buffer.dtype != torch.int32
@@ -1079,7 +1099,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             indexer_metadata.num_actual_tokens == 0
             and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
         ):
-            if self.topk_indices_buffer is not None:
+            if kpool == 1 and self.topk_indices_buffer is not None:
                 output = self.topk_indices_buffer[:num_tokens]
                 output.fill_(-1)
                 return output[:, :output_width].unsqueeze(1)
@@ -1090,6 +1110,8 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         # history, so the packed indices are bitwise-equal to the
         # replicated path before the exchange restores the global row order.
         row_shard = indexer_metadata.indexer_row_shard
+        if row_shard is not None and kpool != 1:
+            raise ValueError("Compact QSFA requires a replicated indexer.")
         if row_shard is not None:
             scoring: AscendIndexerKPoolRowShard | AscendIndexerKPoolMetadata = row_shard
             output_buffer: torch.Tensor | None = (
@@ -1101,7 +1123,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         if quantized:
             assert indexer_scale_cache is not None
             query = q_values
-            indexer_op = partial(self._pool_key_indexer_fp8, k_descale=indexer_scale_cache[..., 0])
+            indexer_op = partial(self._pool_key_indexer_fp8, k_descale=indexer_scale_cache[..., 0], kpool=kpool)
         else:
             query = q_values.to(indexer_cache.dtype)
             indexer_op = self._cann_pool_key_indexer
@@ -1120,6 +1142,8 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             pool_size=self.index_kpool,
             mask_mode=3,
         )
+        if kpool != 1:
+            return indices.unsqueeze(1)
         output = self._pack_keypool_indices(indices, scoring, self.topk_tokens, self.index_kpool, output_buffer)
         if row_shard is not None and self.topk_indices_buffer is not None:
             _exchange_row_shard_topk(self.topk_indices_buffer, row_shard, output_width)

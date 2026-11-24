@@ -104,7 +104,11 @@ class IndexerWrapper(nn.Module):
         k_hidden_states: torch.Tensor,
         indexer_metadata: AttentionMetadata,
         compute_topk: bool = True,
+        *,
+        kpool: int = 1,
     ) -> torch.Tensor | None:
+        if kpool != 1:
+            return self.impl(hidden_states, q_c, k_hidden_states, indexer_metadata, compute_topk, kpool=kpool)
         return self.impl(
             hidden_states,
             q_c,
