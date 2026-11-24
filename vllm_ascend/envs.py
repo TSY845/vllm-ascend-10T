@@ -49,6 +49,9 @@ def _bool_env(name: str, default: bool) -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Optional local shared library for the Ascend 950 GLM compact QSFA adapter.
+    # Unset by default. Contains an absolute file path and no credentials.
+    "VLLM_ASCEND_GLM53_QSFA_LIBRARY": lambda: os.getenv("VLLM_ASCEND_GLM53_QSFA_LIBRARY"),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

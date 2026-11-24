@@ -32,6 +32,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 )
 from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
 from vllm_ascend.attention.indexer import AscendSFAIndexerCache
+from vllm_ascend.attention.indexer_kpool import Glm5NextKPoolIndexerBackend
 from vllm_ascend.attention.sparse_flash_mla import (
     HIF8_QUANT_MODE,
     SMLA_QUANT_METADATA_SIZE,
@@ -2439,6 +2440,31 @@ class AscendSFAImpl(MLAAttentionImpl):
         # A sharded-decode PCP rank can own no request but must still write
         # and gather KV with the other ranks.
         has_local_query = attn_metadata.num_actual_tokens > 0
+        parallel = self.vllm_config.parallel_config
+        config = self.vllm_config.model_config.hf_text_config
+        kpool = 1
+        compact_kv = None
+        indexer_backend = getattr(self.indexer, "impl", self.indexer)
+        if (
+            getattr(config, "qsfa_kpool", 1) == 4
+            and has_local_query
+            and isinstance(indexer_backend, Glm5NextKPoolIndexerBackend)
+            and indexer_backend.index_kpool == 4
+            and indexer_backend.enable_sparse_li_c8
+            and not self.use_index_cache
+            and not self.skip_topk
+            and parallel.prefill_context_parallel_size == 1
+            and parallel.decode_context_parallel_size == 1
+            and indexer_attn_metadata is not None
+            and indexer_attn_metadata.indexer_row_shard is None
+            and self.enable_sparse_sfa_c8
+            and self.qk_rope_head_dim == 0
+        ):
+            cache = kv_cache[0]
+            if cache.is_contiguous():
+                compact_kv = cache.view(-1, attn_metadata.block_size, *cache.shape[2:])
+                if DeviceOperator.supports_compact_qsfa(ql_nope, compact_kv, attn_metadata.block_size):
+                    kpool = indexer_backend.index_kpool
         if self.runtime_has_indexer:
             # One unified indexer call: k path -> cache write -> top-k
             # selection (the selection kernel reads the freshly written
@@ -2458,6 +2484,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 indexer_attn_metadata,
                 compute_topk=not self.skip_topk
                 and (has_local_query or getattr(indexer_attn_metadata, "kv_gather_block_ids", None) is not None),
+                **({"kpool": kpool} if kpool > 1 else {}),
             )
             # Release pending indexer receive buffers after their consumer.
             k_hidden_states = None
@@ -2482,7 +2509,19 @@ class AscendSFAImpl(MLAAttentionImpl):
         # reuse cached top-k indices and have no indexer, so the indexer's
         # forward cannot provide the save event or fallback load gate for them.
         with attention_transfer_window():
-            if has_local_query:
+            if has_local_query and kpool > 1:
+                assert compact_kv is not None
+                attn_output = DeviceOperator.execute_compact_qsfa(
+                    ql_nope,
+                    compact_kv,
+                    topk_indices,
+                    attn_metadata.block_table,
+                    actual_seq_lengths_query,
+                    actual_seq_lengths_key,
+                    self.scale,
+                    kpool,
+                )
+            elif has_local_query:
                 attn_output = self._execute_sparse_flash_attention_process(
                     ql_nope,
                     q_pe,

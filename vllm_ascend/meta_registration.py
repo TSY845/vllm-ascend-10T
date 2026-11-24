@@ -1,6 +1,7 @@
 import torch
 from torch.library import Library
 
+from vllm_ascend import envs
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 # This file provides a template and registration utilities for writing "meta" implementations
@@ -79,3 +80,34 @@ def sgmv_expand_meta(
 if get_current_hardware_profile().supports(HardwareCapability.BGMV_SGMV_META_REGISTRATION):
     register_meta_if_necessary("_C_ascend", "bgmv_expand", bgmv_expand_meta)
     register_meta_if_necessary("_C_ascend", "sgmv_expand", sgmv_expand_meta)
+
+_ep8_qsfa_library = envs.VLLM_ASCEND_GLM53_QSFA_LIBRARY
+if _ep8_qsfa_library:
+    torch.ops.load_library(_ep8_qsfa_library)
+
+    @torch.library.register_fake("x50063558_qsfa::queued")
+    def _ep8_qsfa_fake(query, kv, indices, block_table, query_lengths, kv_lengths, scale, kpool=1):
+        return torch.empty_like(query, memory_format=torch.contiguous_format)
+
+    if hasattr(torch.ops.x50063558_qsfa, "pool_key_indexer"):
+
+        @torch.library.register_fake("x50063558_qsfa::pool_key_indexer")
+        def _ep8_pool_key_indexer_fake(
+            query,
+            key,
+            weights,
+            pool_tail,
+            query_lengths,
+            key_lengths,
+            block_table,
+            query_scale,
+            key_scale,
+            topk,
+            output_mode=2,
+        ):
+            # Match the compact and expanded four-key pool ABI.
+            pool_size = 4
+            width = topk // pool_size if output_mode == 2 else topk + pool_size - 1
+            indices = torch.empty((query.shape[0], width), device=query.device, dtype=torch.int32)
+            values = torch.empty((0,), device=query.device, dtype=torch.float32)
+            return indices, values
