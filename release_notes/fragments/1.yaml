@@ -1,0 +1,6 @@
+pr: 1
+entries:
+  - category: performance
+    text: GLM-5.3-Flash can pass compact pool IDs directly from the FP8 PoolKeyIndexer to QSFA on A5.
+    model: GLM-5.3-Flash
+    hardware: [A5]
