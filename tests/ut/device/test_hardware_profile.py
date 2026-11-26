@@ -121,6 +121,8 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.FLA_GDN_RECURRENT_FUSION,
             HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
             HardwareCapability.FP8_ATTENTION,
+            HardwareCapability.POOL_KEY_INDEXER_FP8,
+            HardwareCapability.KEY_POOL_TOKEN_KV,
             HardwareCapability.INDEXER_QUANT_CACHE,
             HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
             HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,

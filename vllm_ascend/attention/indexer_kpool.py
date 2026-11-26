@@ -52,6 +52,9 @@ PURE_TRITON_KEYPOOL_MAX_TOKENS = PURE_TRITON_KEYPOOL_MAX_QUERY * PURE_TRITON_KEY
 # Limit the vector tile to the measured GLM-5.3 R4/D128 resource footprint.
 PURE_TRITON_KEYPOOL_MAX_TILE_ELEMENTS = 4 * 128
 
+# The CANN token_kv kernel requires a complete FP32 pool tile in this UB buffer.
+KEY_POOL_FULL_CHANNEL_TILE_BYTES = 32 * 1024
+
 # Below this many query rows per rank, keep every rank scoring the whole
 # batch: short batches spend more on the extra TP gather than the removed
 # duplicate scoring saves (mirrors the upstream vLLM total-rows gate).
@@ -1054,6 +1057,9 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             self._write_keypool_caches = fused.write_keypool_caches
             self._fused_keypool_and_write_caches = fused.fused_keypool_and_write_caches
             self._key_pool = torch.ops.cann_ops_transformer.key_pool
+            self._key_pool_with_token_kv = None
+            if get_current_hardware_profile().supports(HardwareCapability.KEY_POOL_TOKEN_KV):
+                self._key_pool_with_token_kv = getattr(torch.ops.cann_ops_transformer, "key_pool_with_token_kv", None)
             self._pool_key_indexer = adapters.pool_key_indexer_nonempty
             self._cann_pool_key_indexer = torch.ops.cann_ops_transformer.pool_key_indexer
         except (ImportError, AttributeError) as exc:
@@ -1195,7 +1201,19 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             gate_weight = self.index_kpool_compress_gate
             # CANN can update the tail before other cores finish reading history.
             state = self._prepare_keypool_state(tail_cache, cache_metadata.start_pos, tail_metadata, self.index_kpool)
-            pooled_key = self._key_pool(
+            retained_indices = inputs.retained_indices
+            # Export is dense over the queries. Keep retained-only projection for long prefills.
+            export_token_kv = (
+                not int8
+                and retained_indices is not None
+                and self._key_pool_with_token_kv is not None
+                and hidden_states.shape[0] <= retained_indices.numel()
+                and norm_weight is not None
+                and norm_bias is not None
+                and self.index_kpool * self.head_dim * torch.float32.itemsize <= KEY_POOL_FULL_CHANNEL_TILE_BYTES
+            )
+            key_pool = self._key_pool_with_token_kv if export_token_kv else self._key_pool
+            pooled_key = key_pool(
                 hidden_states,
                 key_weight,
                 gate_weight,
@@ -1209,18 +1227,26 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
                 cmp_ratio=self.index_kpool,
                 norm_eps=norm_eps,
             )
+            token_kv = None
+            if export_token_kv:
+                pooled_key, token_kv = pooled_key
             if int8:
                 pooled_key, pooled_scales = self._symmetric_int8(pooled_key)
             else:
                 pooled_scales = None
             tail_key = tail_gate = None
-            if tail_metadata.cann_inputs.retained_indices is not None:
-                # Re-project the live MTP rollback window missing from CANN state.
-                tail_hidden = self._gather_retained_hidden(hidden_states, tail_metadata.cann_inputs.retained_indices)
-                tail_key = F.linear(tail_hidden, key_weight).float()
+            if retained_indices is not None:
+                if token_kv is None:
+                    tail_hidden = self._gather_retained_hidden(hidden_states, retained_indices)
+                    tail_key = F.linear(tail_hidden, key_weight).float()
+                    tail_gate = F.linear(tail_hidden, gate_weight).float()
+                else:
+                    retained = token_kv.index_select(0, retained_indices.flatten())
+                    key, gate = retained.split(self.head_dim, dim=-1)
+                    tail_key = key.float()
+                    tail_gate = gate.float().contiguous()
                 if norm_weight is not None:
                     tail_key = F.layer_norm(tail_key, (self.head_dim,), norm_weight, norm_bias, norm_eps)
-                tail_gate = F.linear(tail_hidden, gate_weight).float()
             self._write_keypool_caches(
                 tail_cache,
                 indexer_cache,

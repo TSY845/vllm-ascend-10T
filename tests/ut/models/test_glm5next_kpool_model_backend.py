@@ -659,6 +659,73 @@ def test_cann_backend_reports_missing_operator_dependencies(monkeypatch, missing
     assert missing in [call.args[0] for call in loader.call_args_list]
 
 
+@pytest.mark.parametrize("mode", ["export", "old_package", "prefill", "no_retention", "no_norm", "channel_split"])
+def test_cann_keypool_projects_only_the_mtp_rollback_rows(mode):
+    op = Glm5NextKPoolIndexerBackend.__new__(Glm5NextKPoolIndexerBackend)
+    nn.Module.__init__(op)
+    # D512 × R32 requires 64 KiB per FP32 tile, beyond KeyPool's 32 KiB capacity.
+    op.head_dim, op.index_kpool = (512, 32) if mode == "channel_split" else (128, 4)
+    op.topk_tokens = op.index_kpool
+    op.k_norm = nn.LayerNorm(op.head_dim, elementwise_affine=mode != "no_norm")
+    op.topk_indices_buffer = None
+    op._key_gate_weight = None
+    op.index_kpool_compress_ape = torch.zeros(op.index_kpool, op.head_dim)
+    tokens = 8
+    hidden = torch.arange(tokens * 3, dtype=torch.bfloat16).view(tokens, 3) / tokens
+    op.wk_weights_proj = nn.Linear(hidden.shape[1], op.head_dim, dtype=hidden.dtype, bias=False)
+    op.index_kpool_compress_gate = nn.Parameter(torch.randn_like(op.wk_weights_proj.weight))
+    projections = [
+        torch.nn.functional.linear(hidden, weight)
+        for weight in (op.wk_weights_proj.weight, op.index_kpool_compress_gate)
+    ]
+    pooled = torch.empty(2, op.head_dim, dtype=hidden.dtype)
+    op._key_pool = MagicMock(return_value=pooled)
+    op._key_pool_with_token_kv = (
+        None if mode == "old_package" else MagicMock(return_value=(pooled, torch.cat(projections, dim=-1)))
+    )
+    op._prepare_keypool_state = MagicMock()
+    op._gather_retained_hidden = MagicMock(wraps=cann_keypool.gather_retained_hidden)
+    op._write_keypool_caches = MagicMock()
+    metadata = _indexer_metadata()
+    metadata.query_start_loc = torch.tensor([0, 4, 8], dtype=torch.int32)
+    metadata.start_pos = torch.zeros(2, dtype=torch.int32)
+    metadata.pool_tail = torch.zeros(2, dtype=torch.int64)
+    metadata.pooled_slot_mapping = torch.tensor([0, 2], dtype=torch.int64)
+
+    # Exercise non-monotonic indices and padded duplicates across two requests.
+    retained = torch.tensor([[3, 1, 3, 0], [7, 5, 6, 7]])
+    if mode == "prefill":
+        retained = retained[:, -2:].contiguous()
+    tail_metadata = _tail_metadata()
+    tail_metadata.block_size = op.index_kpool
+    tail_metadata.cann_inputs = SimpleNamespace(retained_indices=None if mode == "no_retention" else retained)
+    cache = torch.empty(2, 2, 1, op.head_dim, dtype=torch.bfloat16)
+    tail = torch.empty(2, tail_metadata.block_size, 2 * op.head_dim)
+
+    assert op._forward_cann(hidden, None, None, cache, tail, metadata, tail_metadata, compute_topk=False) is None
+    if mode == "export":
+        op._key_pool_with_token_kv.assert_called_once()
+        op._key_pool.assert_not_called()
+        op._gather_retained_hidden.assert_not_called()
+    else:
+        op._key_pool.assert_called_once()
+        if op._key_pool_with_token_kv is not None:
+            op._key_pool_with_token_kv.assert_not_called()
+
+    tail_key, tail_gate, actual_pooled = op._write_keypool_caches.call_args.args[2:5]
+    assert actual_pooled is pooled
+    if mode == "no_retention":
+        assert tail_key is tail_gate is None
+        op._gather_retained_hidden.assert_not_called()
+    else:
+        expected_key, expected_gate = [p.index_select(0, retained.flatten()).float() for p in projections]
+        if op.k_norm.weight is not None:
+            expected_key = op.k_norm(expected_key)
+        torch.testing.assert_close(tail_key, expected_key)
+        torch.testing.assert_close(tail_gate, expected_gate)
+        assert tail_key.is_contiguous() and tail_gate.is_contiguous()
+
+
 @pytest.mark.parametrize("compute_topk", [False, True])
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize(
