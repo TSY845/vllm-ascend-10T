@@ -103,6 +103,8 @@ class HardwareCapability(Enum):
     FP8_ATTENTION = auto()
     # CANN PoolKeyIndexer quant_mode=0 with E4M3 query/key and FP32 descales.
     POOL_KEY_INDEXER_FP8 = auto()
+    # CANN KeyPool can export per-token K and Gate projections on this device.
+    KEY_POOL_TOKEN_KV = auto()
     # Prepare and reuse the fixed CANN GBSA schedule across supported M3 decode layers.
     # Callers must also check block size, dtype, and uniform query length.
     MINIMAX_M3_GBSA_METADATA_REUSE = auto()
@@ -405,6 +407,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FLA_GDN_PREFILL,
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.POOL_KEY_INDEXER_FP8,
+                    HardwareCapability.KEY_POOL_TOKEN_KV,
                     HardwareCapability.INDEXER_QUANT_CACHE,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
                     HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,

@@ -4,3 +4,7 @@ entries:
     text: GLM-5.3-Flash can pass compact pool IDs directly from the FP8 PoolKeyIndexer to QSFA on A5.
     model: GLM-5.3-Flash
     hardware: [A5]
+  - category: performance
+    text: GLM-5.3-Flash can reuse KeyPool projections for MTP rollback on Ascend 950 with the matching CANN package.
+    model: GLM-5.3-Flash
+    hardware: [A5]
