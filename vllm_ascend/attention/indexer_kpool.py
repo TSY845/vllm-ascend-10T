@@ -1058,8 +1058,16 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             self._fused_keypool_and_write_caches = fused.fused_keypool_and_write_caches
             self._key_pool = torch.ops.cann_ops_transformer.key_pool
             self._key_pool_with_token_kv = None
+            self._load_token_kv_for_tail = None
             if get_current_hardware_profile().supports(HardwareCapability.KEY_POOL_TOKEN_KV):
                 self._key_pool_with_token_kv = getattr(torch.ops.cann_ops_transformer, "key_pool_with_token_kv", None)
+                if self._key_pool_with_token_kv is not None:
+                    helper = "cann_ops_transformer.ops.attention.key_pool.triton_tail"
+                    try:
+                        self._load_token_kv_for_tail = import_module(helper).load_token_kv_for_tail
+                    except ModuleNotFoundError as exc:
+                        if exc.name != helper:
+                            raise
             self._pool_key_indexer = adapters.pool_key_indexer_nonempty
             self._cann_pool_key_indexer = torch.ops.cann_ops_transformer.pool_key_indexer
         except (ImportError, AttributeError) as exc:
@@ -1235,7 +1243,16 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             else:
                 pooled_scales = None
             tail_key = tail_gate = None
-            if retained_indices is not None:
+            tail_kwargs = {}
+            if token_kv is not None and self._load_token_kv_for_tail is not None:
+                tail_kwargs = dict(
+                    token_kv=token_kv,
+                    token_kv_loader=self._load_token_kv_for_tail,
+                    norm_weight=norm_weight,
+                    norm_bias=norm_bias,
+                    norm_eps=norm_eps,
+                )
+            elif retained_indices is not None:
                 if token_kv is None:
                     tail_hidden = self._gather_retained_hidden(hidden_states, retained_indices)
                     tail_key = F.linear(tail_hidden, key_weight).float()
@@ -1258,6 +1275,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
                 state,
                 scale_cache=indexer_scale_cache,
                 pooled_scales=pooled_scales,
+                **tail_kwargs,
             )
         # Sharing top-k still advances the compressed cache and raw tail.
         if not compute_topk:

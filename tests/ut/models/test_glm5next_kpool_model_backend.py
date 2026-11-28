@@ -384,6 +384,7 @@ def test_keypool_dispatch_writes_packed_or_reprojected_rows(
     pooled = torch.tensor([[-1.0, 1.0]], dtype=torch.bfloat16)
     op._prepare_keypool_state = MagicMock(return_value=state)
     op._key_pool = MagicMock(return_value=pooled)
+    op._key_pool_with_token_kv = None
     op._gather_retained_hidden = MagicMock(wraps=cann_keypool.gather_retained_hidden)
     op._write_keypool_caches = MagicMock()
 
@@ -659,7 +660,9 @@ def test_cann_backend_reports_missing_operator_dependencies(monkeypatch, missing
     assert missing in [call.args[0] for call in loader.call_args_list]
 
 
-@pytest.mark.parametrize("mode", ["export", "old_package", "prefill", "no_retention", "no_norm", "channel_split"])
+@pytest.mark.parametrize(
+    "mode", ["fused_export", "export", "old_package", "prefill", "no_retention", "no_norm", "channel_split"]
+)
 def test_cann_keypool_projects_only_the_mtp_rollback_rows(mode):
     op = Glm5NextKPoolIndexerBackend.__new__(Glm5NextKPoolIndexerBackend)
     nn.Module.__init__(op)
@@ -683,6 +686,7 @@ def test_cann_keypool_projects_only_the_mtp_rollback_rows(mode):
     op._key_pool_with_token_kv = (
         None if mode == "old_package" else MagicMock(return_value=(pooled, torch.cat(projections, dim=-1)))
     )
+    op._load_token_kv_for_tail = MagicMock() if mode == "fused_export" else None
     op._prepare_keypool_state = MagicMock()
     op._gather_retained_hidden = MagicMock(wraps=cann_keypool.gather_retained_hidden)
     op._write_keypool_caches = MagicMock()
@@ -703,7 +707,7 @@ def test_cann_keypool_projects_only_the_mtp_rollback_rows(mode):
     tail = torch.empty(2, tail_metadata.block_size, 2 * op.head_dim)
 
     assert op._forward_cann(hidden, None, None, cache, tail, metadata, tail_metadata, compute_topk=False) is None
-    if mode == "export":
+    if mode in ("fused_export", "export"):
         op._key_pool_with_token_kv.assert_called_once()
         op._key_pool.assert_not_called()
         op._gather_retained_hidden.assert_not_called()
@@ -714,7 +718,15 @@ def test_cann_keypool_projects_only_the_mtp_rollback_rows(mode):
 
     tail_key, tail_gate, actual_pooled = op._write_keypool_caches.call_args.args[2:5]
     assert actual_pooled is pooled
-    if mode == "no_retention":
+    if mode == "fused_export":
+        assert tail_key is tail_gate is None
+        kwargs = op._write_keypool_caches.call_args.kwargs
+        assert kwargs["token_kv"] is op._key_pool_with_token_kv.return_value[1]
+        assert kwargs["token_kv_loader"] is op._load_token_kv_for_tail
+        assert kwargs["norm_weight"] is op.k_norm.weight
+        assert kwargs["norm_bias"] is op.k_norm.bias
+        assert kwargs["norm_eps"] == op.k_norm.eps
+    elif mode == "no_retention":
         assert tail_key is tail_gate is None
         op._gather_retained_hidden.assert_not_called()
     else:

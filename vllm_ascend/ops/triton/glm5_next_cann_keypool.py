@@ -214,7 +214,19 @@ def fused_keypool_and_write_caches(
     )
 
 
-@triton.jit(do_not_specialize=["tail_rows", "tail_blocks", "cache_blocks", "INPUT_STRIDE", "INPUT_WIDTH"])
+@triton.jit(
+    do_not_specialize=[
+        "tail_rows",
+        "tail_blocks",
+        "cache_blocks",
+        "INPUT_STRIDE",
+        "INPUT_WIDTH",
+        "retained_stride",
+        "token_count",
+        "token_stride",
+        "norm_eps",
+    ]
+)
 def _write_keypool_caches_kernel(
     tail,
     cache,
@@ -227,6 +239,14 @@ def _write_keypool_caches_kernel(
     state_rows,
     state,
     slots,
+    token_kv,
+    retained,
+    norm_weight,
+    norm_bias,
+    token_count,
+    token_stride,
+    retained_stride,
+    norm_eps,
     tail_rows,
     HEAD_DIM: tl.constexpr,
     PAGE_ROWS: tl.constexpr,
@@ -240,6 +260,7 @@ def _write_keypool_caches_kernel(
     INPUT_STRIDE,
     INPUT_WIDTH,
     SPECULATIVE: tl.constexpr,
+    TOKEN_KV_LOADER: tl.constexpr,
     FP8: tl.constexpr,
     INT8: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -250,7 +271,21 @@ def _write_keypool_caches_kernel(
         input_row = row // INPUT_WIDTH * INPUT_STRIDE + row % INPUT_WIDTH
         dest = tl.load(writes + input_row).to(tl.int64)
         valid = (dest >= 0) & (dest // PAGE_ROWS < tail_blocks) & (dest % PAGE_ROWS < CAPACITY)
-        if SPECULATIVE:
+        if TOKEN_KV_LOADER is not None:
+            retained_row = row // INPUT_WIDTH * retained_stride + row % INPUT_WIDTH
+            tail_value, valid = TOKEN_KV_LOADER(
+                token_kv,
+                retained + retained_row,
+                norm_weight,
+                norm_bias,
+                token_count,
+                token_stride,
+                norm_eps,
+                valid,
+                cols,
+                HEAD_DIM,
+            )
+        elif SPECULATIVE:
             k = tl.load(key + row * HEAD_DIM + cols, valid & (cols < HEAD_DIM), other=0)
             g = tl.load(
                 gate + row * HEAD_DIM + cols - HEAD_DIM, valid & (cols >= HEAD_DIM) & (cols < 2 * HEAD_DIM), other=0
@@ -280,10 +315,26 @@ def _write_keypool_caches_kernel(
 
 
 def write_keypool_caches(
-    tail, cache, key, gate, pooled, metadata, tail_metadata, state, scale_cache=None, pooled_scales=None
+    tail,
+    cache,
+    key,
+    gate,
+    pooled,
+    metadata,
+    tail_metadata,
+    state,
+    scale_cache=None,
+    pooled_scales=None,
+    *,
+    token_kv=None,
+    token_kv_loader=None,
+    norm_weight=None,
+    norm_bias=None,
+    norm_eps=1e-6,
 ):
     inputs = tail_metadata.cann_inputs
     writes = inputs.write_indices
+    retained = inputs.retained_indices if token_kv is not None else None
     tail_rows = writes.numel()
     pooled_rows = pooled.shape[0]
     fp8 = cache.dtype == torch.float8_e4m3fn
@@ -307,6 +358,14 @@ def write_keypool_caches(
         inputs.state_indices,
         state,
         metadata.pooled_slot_mapping,
+        token_kv,
+        retained,
+        norm_weight,
+        norm_bias,
+        token_kv.shape[0] if token_kv is not None else 0,
+        token_kv.stride(0) if token_kv is not None else 0,
+        retained.stride(0) if retained is not None else 0,
+        norm_eps,
         tail_rows,
         cache.shape[-1],
         inputs.page_rows,
@@ -320,6 +379,7 @@ def write_keypool_caches(
         writes.stride(0),
         writes.shape[1],
         key is not None,
+        token_kv_loader,
         fp8,
         int8,
         triton.next_power_of_2(2 * cache.shape[-1]),
