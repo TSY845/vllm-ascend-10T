@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from inspect import signature
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -106,7 +107,10 @@ def test_business_shape_index_packing_reuses_output_without_running_kernel(monke
 
 
 @pytest.mark.parametrize("quantized", [False, True])
-def test_cache_writer_passes_padded_page_and_block_layout_without_running_kernel(monkeypatch, quantized):
+@pytest.mark.parametrize("fused", [False, True])
+def test_cache_writer_passes_padded_page_and_block_layout_without_running_kernel(monkeypatch, quantized, fused):
+    kernel = adapters._write_keypool_caches_kernel
+    parameters = signature(getattr(kernel, "fn", kernel)).parameters
     launch = MagicMock()
     monkeypatch.setattr(adapters, "_write_keypool_caches_kernel", launch)
     dim = 128
@@ -118,25 +122,54 @@ def test_cache_writer_passes_padded_page_and_block_layout_without_running_kernel
     state_rows = torch.empty_like(writes)
     slots = torch.tensor([0, 33, 96, -1], dtype=torch.int64)
     metadata = SimpleNamespace(pooled_slot_mapping=slots)
+    retained = torch.empty(1, 6, dtype=torch.int64)[:, : writes.shape[1]] if fused else None
+    token_kv = torch.empty(4, 3 * dim, dtype=torch.bfloat16)[:, : 2 * dim] if fused else None
+    loader = object() if fused else None
+    weight = torch.empty(dim) if fused else None
+    bias = torch.empty(dim) if fused else None
     tail_metadata = SimpleNamespace(
-        cann_inputs=SimpleNamespace(write_indices=writes, state_indices=state_rows, page_rows=80)
+        cann_inputs=SimpleNamespace(
+            write_indices=writes, state_indices=state_rows, page_rows=80, retained_indices=retained
+        )
     )
     state = torch.empty(5, 4, 2 * dim)
     adapters.write_keypool_caches(
-        tail, cache, None, None, pooled, metadata, tail_metadata, state, scale_cache=scale_cache
+        tail,
+        cache,
+        None,
+        None,
+        pooled,
+        metadata,
+        tail_metadata,
+        state,
+        scale_cache=scale_cache,
+        token_kv=token_kv,
+        token_kv_loader=loader,
+        norm_weight=weight,
+        norm_bias=bias,
     )
-    args = launch.__getitem__.return_value.call_args.args
+    args = dict(zip(parameters, launch.__getitem__.return_value.call_args.args, strict=True))
     assert launch.__getitem__.call_args.args == ((7,),)
-    assert args[0] is tail
-    assert args[1] is cache
-    assert args[2] is scale_cache
-    assert args[18] == (scale_cache.stride(0) if quantized else 0)
-    assert args[23] is quantized
-    tensors = [arg for arg in args if isinstance(arg, torch.Tensor)]
-    assert any(arg is slots for arg in tensors)
-    assert any(arg is writes for arg in tensors)
-    assert any(arg is state_rows for arg in tensors)
-    scalars = [arg for arg in args if isinstance(arg, int)]
-    assert scalars[:7] == [3, dim, 80, 3, 7, 3, 32]
-    assert 48 * dim in scalars
-    assert dim + 64 in scalars
+    assert args["tail"] is tail
+    assert args["cache"] is cache
+    assert args["scale_cache"] is scale_cache
+    assert args["SCALE_STRIDE"] == (scale_cache.stride(0) if quantized else 0)
+    assert args["QUANTIZED"] is quantized
+    assert args["slots"] is slots
+    assert args["writes"] is writes
+    assert args["state_rows"] is state_rows
+    assert args["tail_rows"] == writes.numel()
+    assert args["HEAD_DIM"] == dim
+    assert args["PAGE_ROWS"] == 80
+    assert args["CAPACITY"] == 7
+    assert args["tail_blocks"] == args["cache_blocks"] == 3
+    assert args["BLOCK_SIZE"] == 32
+    assert args["CACHE_STRIDE"] == cache.stride(0)
+    assert args["POOLED_STRIDE"] == pooled.stride(0)
+    assert args["retained"] is retained
+    assert args["retained_stride"] == (retained.stride(0) if fused else 0)
+    assert args["token_kv"] is token_kv
+    assert args["token_stride"] == (token_kv.stride(0) if fused else 0)
+    assert args["TOKEN_KV_LOADER"] is loader
+    assert args["norm_weight"] is weight
+    assert args["norm_bias"] is bias

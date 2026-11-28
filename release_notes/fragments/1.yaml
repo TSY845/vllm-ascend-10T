@@ -5,6 +5,8 @@ entries:
     model: GLM-5.3-Flash
     hardware: [A5]
   - category: performance
-    text: GLM-5.3-Flash can reuse KeyPool projections for MTP rollback on Ascend 950 with the matching CANN package.
+    text: >-
+      GLM-5.3-Flash reuses KeyPool projections for MTP rollback on Ascend 950.
+      With the matching package, the cache writer also gathers and normalizes those projections in one kernel.
     model: GLM-5.3-Flash
     hardware: [A5]
