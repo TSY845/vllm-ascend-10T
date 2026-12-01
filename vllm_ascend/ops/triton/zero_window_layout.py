@@ -1,41 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
+from bisect import bisect_left
 from collections.abc import Sequence
 
 
-def batches_for_components(
-    components: Sequence[tuple[Sequence[int], int]],
-    nominal_batches: int,
-) -> tuple[int, list[tuple[list[int], list[int], list[tuple[int, int, int]]]]]:
-    """Pack valid tiles against a shared int32-word budget across components."""
-    total_words = sum(sum(sizes) for sizes, _ in components)
-    largest_tile = max(
-        (min(size, tile_words) for sizes, tile_words in components for size in sizes),
-        default=0,
-    )
-    budget = max(largest_tile, (total_words + nominal_batches - 1) // nominal_batches)
-    layouts = []
-    for sizes, tile_words in components:
-        segments: list[int] = []
-        offsets: list[int] = []
-        batches: list[tuple[int, int, int]] = []
-        first = words = 0
-        for segment, size in enumerate(sizes):
-            for offset in range(0, size, tile_words):
-                valid_words = min(tile_words, size - offset)
-                if words + valid_words > budget:
-                    batches.append((first, len(segments), words))
-                    first, words = len(segments), 0
-                segments.append(segment)
-                offsets.append(offset)
-                words += valid_words
-        if words:
-            batches.append((first, len(segments), words))
-        layouts.append((segments, offsets, batches))
-    return budget, layouts
+def partition_zero_tiles(
+    page_sizes: Sequence[int], tile_words: int, max_ids: int, num_windows: int
+) -> tuple[list[int], list[int], list[list[int]]]:
+    """Split all pages for each possible ID count into equal-word windows."""
+    segments: list[int] = []
+    offsets: list[int] = []
+    prefix_words = [0]
+    for segment, size in enumerate(page_sizes):
+        for offset in range(0, size, tile_words):
+            segments.append(segment)
+            offsets.append(offset)
+            prefix_words.append(prefix_words[-1] + min(tile_words, size - offset))
 
+    page_words = prefix_words[-1]
+    if not page_words:
+        return segments, offsets, [[0] * (num_windows + 1) for _ in range(max_ids + 1)]
 
-def projection_windows(num_batches: int, num_projections: int) -> list[int]:
-    """Place at most one batch at each projection, spread over the replay."""
-    if not 0 < num_batches <= num_projections:
-        return []
-    return [i * num_projections // num_batches for i in range(num_batches)]
+    boundaries = []
+    for num_ids in range(max_ids + 1):
+        row = []
+        for window in range(num_windows + 1):
+            page, words = divmod(window * num_ids * page_words // num_windows, page_words)
+            row.append(page * len(segments) + bisect_left(prefix_words, words))
+        boundaries.append(row)
+    return segments, offsets, boundaries

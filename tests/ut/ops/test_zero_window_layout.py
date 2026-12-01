@@ -1,43 +1,49 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
 
-from vllm_ascend.ops.triton.zero_window_layout import batches_for_components, projection_windows
+from vllm_ascend.ops.triton.zero_window_layout import partition_zero_tiles
 
 
 class WindowLayoutTest(unittest.TestCase):
-    def test_covers_each_valid_word_and_charges_the_partial_tile(self):
-        components = [([1, 17, 128, 0, 29], 16), ([81, 7, 48], 16)]
-        budget, layouts = batches_for_components(components, nominal_batches=9)
-        for (page_words, tile_words), (segments, offsets, batches) in zip(
-            components, layouts, strict=True
-        ):
-            covered = [[] for _ in page_words]
-            position = 0
-            for first, end, words in batches:
-                self.assertEqual(first, position)
-                self.assertLessEqual(words, budget)
+    def test_partitions_all_work_for_one_to_four_ids(self):
+        page_sizes = [1, 17, 128, 0, 29, 81, 7, 48, 2048]
+        tile_words = 16
+        num_windows = 59
+        segments, offsets, boundaries = partition_zero_tiles(page_sizes, tile_words, 4, num_windows)
+        tiles = list(zip(segments, offsets, strict=True))
+
+        self.assertEqual(boundaries[0], [0] * (num_windows + 1))
+        for num_ids in range(1, 5):
+            bounds = boundaries[num_ids]
+            self.assertEqual(len(bounds), num_windows + 1)
+            self.assertEqual(bounds[0], 0)
+            self.assertEqual(bounds[-1], num_ids * len(tiles))
+            covered = [[[] for _ in page_sizes] for _ in range(num_ids)]
+            budget = sum(page_sizes) * num_ids / num_windows
+            for first, end in zip(bounds[:-1], bounds[1:], strict=True):
+                self.assertLess(first, end)
                 batch_words = 0
-                for segment, offset in zip(segments[first:end], offsets[first:end], strict=True):
-                    span = range(offset, min(offset + tile_words, page_words[segment]))
-                    covered[segment].extend(span)
+                for index in range(first, end):
+                    page, tile = divmod(index, len(tiles))
+                    segment, offset = tiles[tile]
+                    span = range(offset, min(offset + tile_words, page_sizes[segment]))
+                    covered[page][segment].extend(span)
                     batch_words += len(span)
-                self.assertEqual(words, batch_words)
-                position = end
-            self.assertEqual(position, len(segments))
-            self.assertEqual(covered, [list(range(words)) for words in page_words])
+                self.assertLessEqual(abs(batch_words - budget), tile_words)
+            self.assertEqual(covered, [[list(range(size)) for size in page_sizes]] * num_ids)
 
-    def test_budget_can_fit_the_largest_tile(self):
-        budget, layouts = batches_for_components([([29], 32), ([1], 4)], 44)
-        self.assertEqual(budget, 29)
-        self.assertEqual([batch for _, _, batches in layouts for batch in batches],
-                         [(0, 1, 29), (0, 1, 1)])
+    def test_layout_can_have_empty_windows(self):
+        segments, offsets, boundaries = partition_zero_tiles([0, 3, 0], 4, 1, 59)
+        self.assertEqual(segments, [1])
+        self.assertEqual(offsets, [0])
+        self.assertEqual(boundaries[1][0], 0)
+        self.assertEqual(boundaries[1][-1], 1)
+        lengths = [end - first for first, end in zip(boundaries[1][:-1], boundaries[1][1:], strict=True)]
+        self.assertEqual(sorted(lengths), [0] * 58 + [1])
 
-    def test_window_ordinals_are_unique_and_spaced(self):
-        windows = projection_windows(46, 59)
-        self.assertEqual(len(windows), 46)
-        self.assertEqual(windows, sorted(set(windows)))
-        self.assertGreater(windows[-1], 50)
-        self.assertLess(windows[-1], 59)
-        self.assertEqual(projection_windows(59, 59), list(range(59)))
-        self.assertEqual(projection_windows(60, 59), [])
-        self.assertEqual(projection_windows(0, 59), [])
+    def test_empty_layout_has_no_work(self):
+        self.assertEqual(partition_zero_tiles([], 4, 1, 3), ([], [], [[0] * 4, [0] * 4]))
+
+
+if __name__ == "__main__":
+    unittest.main()

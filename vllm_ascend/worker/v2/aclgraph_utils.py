@@ -46,7 +46,7 @@ from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
 )
-from vllm_ascend.ops.triton.zero_window import NO_BLOCK_ID, NUM_REQUESTS, TOKENS, TOKENS_PER_REQUEST, ZeroWindowPlan
+from vllm_ascend.ops.triton.zero_window import NUM_REQUESTS, TOKENS, TOKENS_PER_REQUEST, ZeroWindowPlan
 from vllm_ascend.utils import use_updatable_graph
 from vllm_ascend.worker.v2.utils import AscendV2KVBlockZeroer, communicator_switch
 
@@ -150,7 +150,7 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                 captured_desc, graph, captured_plan = self._zero_window_replay
                 if desc == captured_desc and self.graphs[desc] is graph and captured_plan.is_complete():
                     plan = captured_plan
-                    plan.block_id.fill_(ids[0])
+                    prepared_count = plan.set_block_ids(ids)
             if use_updatable_graph(attn_backend):
                 result = self._updatable_graph_replay(desc, attn_metadata)
             else:
@@ -159,13 +159,13 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             if plan is not None:
                 # The graph joins the side stream before the worker can publish
                 # the reserved page. Extra IDs use the ordinary zeroer.
-                self.model_runner._draft_prepare_ids = ids[1:]
+                self.model_runner._draft_prepare_ids = ids[prepared_count:]
             return result
         finally:
             try:
                 if plan is not None:
                     # Reset runs after the replay and its side-stream join.
-                    plan.block_id.fill_(NO_BLOCK_ID)
+                    plan.clear_block_ids()
             finally:
                 if metadata is not None:
                     metadata.finish_replay()

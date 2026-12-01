@@ -9,40 +9,45 @@ import torch
 import torch_npu
 from vllm.logger import logger
 from vllm.triton_utils import tl, triton
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import async_tensor_h2d, direct_register_custom_op
 
-from .zero_window_layout import batches_for_components, projection_windows
+from .zero_window_layout import partition_zero_tiles
 
 # Measured on A5 EP16, 32 verification tokens, SWA scheduler block size 128.
 NUM_REQUESTS = 4
 TOKENS_PER_REQUEST = 8
 TOKENS = NUM_REQUESTS * TOKENS_PER_REQUEST
-NO_BLOCK_ID = -1
 _ZERO_GRID = (16,)
 _PROJECTIONS = 59
-_NOMINAL_BATCHES = 44  # Prior single-ID work was about 1.75 ms.
 _active_capture: ContextVar["ZeroWindowPlan | None"] = ContextVar("zero_window_capture", default=None)
 
 
-@triton.jit(do_not_specialize=["first_tile", "end_tile"])
+@triton.jit(do_not_specialize=["window"])
 def _zero_kv_window_kernel(
     addrs,
     strides,
     page_sizes,
     segments,
     offsets,
-    block_id_ptr,
-    first_tile,
-    end_tile,
+    block_state,
+    boundaries,
+    window,
+    NUM_BOUNDARIES: tl.constexpr,
+    TILES_PER_PAGE: tl.constexpr,
     TILE_WORDS: tl.constexpr,
 ):
-    block_id = tl.load(block_id_ptr)
-    if block_id >= 0:
+    num_ids = tl.load(block_state)
+    if num_ids > 0:
+        boundary = boundaries + num_ids * NUM_BOUNDARIES + window
+        first = tl.load(boundary)
+        end = tl.load(boundary + 1)
         columns = tl.arange(0, TILE_WORDS).to(tl.int64)
         zeros = tl.zeros((TILE_WORDS,), dtype=tl.int32)
-        for tile in range(first_tile + tl.program_id(0), end_tile, tl.num_programs(0)):
+        for index in range(first + tl.program_id(0), end, tl.num_programs(0)):
+            block_id = tl.load(block_state + 1 + index // TILES_PER_PAGE)
+            tile = index % TILES_PER_PAGE
             segment = tl.load(segments + tile)
-            start = tl.load(offsets + tile).to(tl.int64)
+            start = tl.load(offsets + tile)
             base = tl.cast(tl.load(addrs + segment), tl.pointer_type(tl.int32))
             stride = tl.load(strides + segment)
             page_size = tl.load(page_sizes + segment)
@@ -52,33 +57,55 @@ def _zero_kv_window_kernel(
 
 class ZeroWindowPlan:
     def __init__(self, metas: list, device: torch.device) -> None:
-        metas = [meta for meta in metas if meta is not None]
-        components = [(meta[2].cpu().tolist(), meta[4]) for meta in metas]
-        _, layouts = batches_for_components(components, _NOMINAL_BATCHES)
-        count = sum(len(layout[2]) for layout in layouts)
-        windows = projection_windows(count, _PROJECTIONS)
-        self.batches: dict[int, tuple] = {}
+        self.events: list[torch.npu.Event] = []
         self.seen = 0
         self.recorded = 0
-        if not windows:
-            logger.warning("DSpark zero windows unavailable: %d batches for %d windows", count, _PROJECTIONS)
+        metas = [meta for meta in metas if meta is not None]
+        if not metas:
             return
+
+        # Flatten both KV components through the same layout for every ID count.
+        addrs, strides, sizes = ([value for meta in metas for value in meta[i].cpu().tolist()] for i in range(3))
+        self.tile_words = min(meta[4] for meta in metas)
+        segments, offsets, boundaries = partition_zero_tiles(sizes, self.tile_words, NUM_REQUESTS, _PROJECTIONS)
+        if not segments:
+            return
+
+        self.tiles_per_page = len(segments)
         self.stream = torch.npu.Stream(device=device)
-        self.block_id = torch.full((1,), NO_BLOCK_ID, device=device, dtype=torch.int64)
         self.drain = torch.npu.Event()
-        ordinals = iter(windows)
-        for meta, (segment_ids, offsets, ranges) in zip(metas, layouts, strict=True):
-            if not ranges:
-                continue
-            seg_tensor = torch.tensor(segment_ids, dtype=torch.int32, device=device)
-            offset_tensor = torch.tensor(offsets, dtype=torch.int32, device=device)
-            for first, end, _ in ranges:
-                args = (*meta[:3], seg_tensor, offset_tensor, self.block_id, first, end)
-                self.batches[next(ordinals)] = (torch.npu.Event(), args, meta[4])
-        # Compile before capture. The sentinel disables all KV writes.
-        for _, args, tile_words in self.batches.values():
-            _zero_kv_window_kernel[_ZERO_GRID](*args, TILE_WORDS=tile_words)
-        logger.info("DSpark zero windows planned: %d batches across %d projections", count, _PROJECTIONS)
+        self.events = [torch.npu.Event() for _ in range(_PROJECTIONS)]
+        # Entry zero is the valid ID count. Only the following valid IDs are loaded.
+        self.block_state = torch.zeros(NUM_REQUESTS + 1, device=device, dtype=torch.int64)
+        self.args = (
+            torch.tensor(addrs, device=device, dtype=torch.uint64),
+            torch.tensor(strides, device=device, dtype=torch.int64),
+            torch.tensor(sizes, device=device, dtype=torch.int64),
+            torch.tensor(segments, device=device, dtype=torch.int32),
+            torch.tensor(offsets, device=device, dtype=torch.int32),
+            self.block_state,
+            torch.tensor(boundaries, device=device, dtype=torch.int32),
+        )
+        # Warm up with no active IDs before capture.
+        self._launch(0)
+        logger.info("DSpark zero windows planned: %d projections, up to %d block IDs", _PROJECTIONS, NUM_REQUESTS)
+
+    def _launch(self, window: int) -> None:
+        _zero_kv_window_kernel[_ZERO_GRID](
+            *self.args,
+            window,
+            NUM_BOUNDARIES=_PROJECTIONS + 1,
+            TILES_PER_PAGE=self.tiles_per_page,
+            TILE_WORDS=self.tile_words,
+        )
+
+    def set_block_ids(self, ids: list[int]) -> int:
+        count = min(len(ids), NUM_REQUESTS)
+        async_tensor_h2d([count, *ids[:count]], out=self.block_state[: count + 1])
+        return count
+
+    def clear_block_ids(self) -> None:
+        self.block_state[:1].zero_()
 
     @contextmanager
     def capture(self) -> Iterator[None]:
@@ -93,19 +120,19 @@ class ZeroWindowPlan:
                 torch.npu.current_stream().wait_event(self.drain)
 
     def before_projection(self) -> None:
-        batch = self.batches.get(self.seen)
+        window = self.seen
         self.seen += 1
-        if batch is None:
+        if window >= len(self.events):
             return
-        event, args, tile_words = batch
+        event = self.events[window]
         event.record()
         self.stream.wait_event(event)
         with torch.npu.stream(self.stream):
-            _zero_kv_window_kernel[_ZERO_GRID](*args, TILE_WORDS=tile_words)
+            self._launch(window)
         self.recorded += 1
 
     def is_complete(self) -> bool:
-        return bool(self.batches) and self.seen == _PROJECTIONS and self.recorded == len(self.batches)
+        return self.seen == self.recorded == _PROJECTIONS
 
 
 def is_window_projection(weight_scale: torch.Tensor) -> bool:
