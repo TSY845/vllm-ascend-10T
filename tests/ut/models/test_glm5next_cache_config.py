@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import AttentionConfig
+from vllm.v1.core.kv_cache_planning import _max_memory_usage_bytes_from_groups
 from vllm.v1.core.single_type_kv_cache_manager import (
     register_all_kvcache_specs,
 )
@@ -20,6 +21,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendMLAAttentionSpec
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.glm5next.cache_config import (
     _get_glm5_next_cache_layout,
     get_glm5_next_kv_cache_config,
@@ -428,7 +430,7 @@ def test_dspark_mla_groups_have_independent_pages_and_complete_budget(draft_bloc
     expected_bytes = native_bytes + 5 * draft_block_size * 576 * 2
     assert get_glm5_next_pool_bytes_per_block(groups) == expected_bytes
     budget = expected_bytes * 17 + expected_bytes - 1
-    plan = get_glm5_next_kv_cache_config(config, groups, budget)
+    plan = get_glm5_next_kv_cache_config(config, groups, num_blocks=17)
     assert plan.num_blocks == 17
     assert sum(tensor.size for tensor in plan.kv_cache_tensors) == 17 * expected_bytes <= budget
     placements = {name: tensor for tensor in plan.kv_cache_tensors for name in get_kv_cache_tensor_layers(tensor)}
@@ -444,7 +446,10 @@ def test_dspark_mla_groups_have_independent_pages_and_complete_budget(draft_bloc
         // group.kv_cache_spec.page_size_bytes
         for group in groups
     )
-    assert get_glm5_next_max_memory_usage(config, groups) == required_blocks * expected_bytes
+    assert (
+        _max_memory_usage_bytes_from_groups(AscendKVCacheConfigBuilder(), config, groups)
+        == required_blocks * expected_bytes
+    )
 
 
 def test_dspark_different_draft_cache_specs_are_not_merged_or_dropped():
@@ -456,7 +461,7 @@ def test_dspark_different_draft_cache_specs_are_not_merged_or_dropped():
     groups = get_glm5_next_kv_cache_groups(config, specs)
     draft_groups = [group for group in groups if set(group.layer_names) & set(names)]
     assert len(draft_groups) == 2
-    plan = get_glm5_next_kv_cache_config(config, groups, get_glm5_next_pool_bytes_per_block(groups))
+    plan = get_glm5_next_kv_cache_config(config, groups, num_blocks=1)
     placements = {name: tensor for tensor in plan.kv_cache_tensors for name in get_kv_cache_tensor_layers(tensor)}
     assert placements[names[0]].size == 128 * 576 * 2
     assert placements[names[1]].size == 256 * 576 * 2
@@ -475,7 +480,7 @@ def test_dspark_pipeline_projection_does_not_allocate_absent_draft_layers():
     ]
     native_bytes = get_glm5_next_pool_bytes_per_block(get_glm5_next_kv_cache_groups(config, make_specs()))
     assert get_glm5_next_pool_bytes_per_block(projected) == native_bytes
-    plan = get_glm5_next_kv_cache_config(config, projected, 10 * native_bytes)
+    plan = get_glm5_next_kv_cache_config(config, projected, num_blocks=10)
     assert plan.num_blocks == 10
     assert all("draft.layers.78.attn" not in get_kv_cache_tensor_layers(t) for t in plan.kv_cache_tensors)
 
@@ -505,7 +510,7 @@ def test_dspark_swa_preserves_window_and_independent_physical_pages(kv_heads):
     config.model_config.max_model_len *= 2
     assert draft.kv_cache_spec.max_memory_usage_bytes(config) == required
     block_bytes = get_glm5_next_pool_bytes_per_block(groups)
-    plan = get_glm5_next_kv_cache_config(config, groups, 19 * block_bytes)
+    plan = get_glm5_next_kv_cache_config(config, groups, num_blocks=19)
     assert plan.num_blocks == 19
     assert sum(t.size for t in plan.kv_cache_tensors) == 19 * block_bytes
     placements = {n: t for t in plan.kv_cache_tensors for n in get_kv_cache_tensor_layers(t)}

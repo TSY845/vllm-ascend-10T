@@ -34,7 +34,9 @@ def test_glm_draft_bf16_page_does_not_pad_target_or_recurrent_pages(monkeypatch)
     layers = {
         name: SimpleNamespace(
             get_kv_cache_spec=lambda _, s=spec: s,
-            get_attn_backend=lambda: SimpleNamespace(),
+            get_attn_backend=lambda: SimpleNamespace(
+                customize_spec=lambda spec: spec, get_supported_kernel_block_sizes=lambda *args: [128]
+            ),
             is_draft_layer=name.startswith("draft."),
         )
         for name, spec in original.items()
@@ -45,7 +47,6 @@ def test_glm_draft_bf16_page_does_not_pad_target_or_recurrent_pages(monkeypatch)
         attention_config=SimpleNamespace(indexer_kv_dtype="auto"),
     )
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils, "enable_sfa_dcp_replicated_indexer", lambda _: False)
     specs = attn_utils.get_kv_cache_spec(cfg)
     assert specs["model.layers.3.attn"].page_size_bytes == main_bytes
     assert specs["model.layers.0.linear_attn"].page_size_bytes == main_bytes

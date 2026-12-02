@@ -261,8 +261,6 @@ def test_worker_prepared_page_zero(monkeypatch, mode, ids, windows, capacity, fa
     monkeypatch.setattr(aclgraph_utils, "use_updatable_graph", lambda _: mode == "updatable")
     for name in ("has_kv_transfer_group", "should_skip_allreduce_across_dp_group"):
         monkeypatch.setattr(model_runner, name, lambda *args: False)
-    for name in ("_start_profiling_chunk_timing", "_finish_profiling_chunk_timing"):
-        monkeypatch.setattr(model_runner, name, lambda *args, **kwargs: None)
     monkeypatch.setattr(model_runner.GPUModelRunner, "update_requests", lambda *args: None)
 
     def replay(*args):

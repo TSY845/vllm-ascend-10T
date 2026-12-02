@@ -12,6 +12,16 @@ import vllm_ascend.models.glm5next.kda as model_kda
 import vllm_ascend.quantization.configs.modelslim_config as modelslim
 import vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 as mxfp8
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig, get_quant_type_for_layer
+from vllm_ascend.quantization.methods import base as quant_base
+
+
+@pytest.fixture(autouse=True)
+def a5_weight_format(monkeypatch):
+    monkeypatch.setattr(
+        quant_base,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(supports_weight_format=lambda fmt: fmt == quant_base.WeightFormat.MXFP8),
+    )
 
 
 @pytest.mark.parametrize(

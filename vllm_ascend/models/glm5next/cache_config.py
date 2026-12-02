@@ -489,13 +489,6 @@ def get_glm5_next_kv_cache_config(
             )
         )
 
-    # Draft scheduler groups draw independent block IDs from the global pool.
-    # Give every draft layer its own backing tensor; none aliases target KV.
-    for group in layout.draft_groups:
-        page_size = group.kv_cache_spec.page_size_bytes
-        for name in group.layer_names:
-            tensors.append(make_tensor(page_size * num_blocks, [name], page_size))
-
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,

@@ -1330,6 +1330,7 @@ def test_draft_rope_provider_isolated_from_nope_target(runtime, monkeypatch):
         scale=0.125,
         dtype=torch.float16,
         use_mla_rope=True,
+        use_quant_flashmla=False,
         vllm_config=SimpleNamespace(speculative_config=None),
     )
     table = torch.arange(16 * 64, dtype=torch.float16).reshape(16, 64)

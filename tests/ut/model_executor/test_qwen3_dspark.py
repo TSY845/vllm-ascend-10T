@@ -213,7 +213,6 @@ def test_dummy_draft_keeps_vocab_weights_when_target_hidden_size_differs(monkeyp
         self.lm_head = nn.Linear(2, 4, bias=False)
 
     monkeypatch.setattr(qwen3_dspark.Qwen3DSparkForCausalLM, "__init__", init_parent)
-    monkeypatch.setattr(eagle_utils, "get_pp_group", lambda: SimpleNamespace(world_size=1))
     config = SimpleNamespace(load_config=SimpleNamespace(load_format=load_format))
     draft = qwen3_dspark.AscendQwen3DSparkForCausalLM(vllm_config=config)
     original_embed, original_head = draft.model.embed_tokens, draft.lm_head
