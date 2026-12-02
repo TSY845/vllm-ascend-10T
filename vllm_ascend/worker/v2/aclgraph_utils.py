@@ -45,8 +45,9 @@ from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
+    get_capture_resource,
 )
-from vllm_ascend.ops.triton.zero_window import NUM_REQUESTS, TOKENS, TOKENS_PER_REQUEST, ZeroWindowPlan
+from vllm_ascend.ops.triton.zero_window import ZeroWindowPlan, make_zero_layout
 from vllm_ascend.utils import use_updatable_graph
 from vllm_ascend.worker.v2.utils import AscendV2KVBlockZeroer, communicator_switch
 
@@ -109,7 +110,7 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream
-        self._zero_window_replay: tuple[BatchExecutionDescriptor, Any, ZeroWindowPlan] | None = None
+        self._capturing_target: ModelWithContext | None = None
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
         if super().needs_capture():
             set_graph_params(self.capture_sizes)
@@ -146,20 +147,19 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                 ):
                     prepare_engram()
             ids = getattr(self.model_runner, "_draft_prepare_ids", None)
-            if ids and self._zero_window_replay is not None:
-                captured_desc, graph, captured_plan = self._zero_window_replay
-                if desc == captured_desc and self.graphs[desc] is graph and captured_plan.is_complete():
+            if ids:
+                captured_plan = self.graphs[desc].capture_resources.get(ZeroWindowPlan)
+                if captured_plan and captured_plan.num_windows and len(ids) <= captured_plan.max_ids:
                     plan = captured_plan
-                    prepared_count = plan.set_block_ids(ids)
+                    plan.set_block_ids(ids)
             if use_updatable_graph(attn_backend):
                 result = self._updatable_graph_replay(desc, attn_metadata)
             else:
                 # This will be removed once the refactoring is fully complete.
                 result = self._graph_relay(attn_backend, desc, num_tokens, attn_metadata)
             if plan is not None:
-                # The graph joins the side stream before the worker can publish
-                # the reserved page. Extra IDs use the ordinary zeroer.
-                self.model_runner._draft_prepare_ids = ids[prepared_count:]
+                # All IDs are covered and the graph has joined the zero stream.
+                self.model_runner._draft_prepare_ids = None
             return result
         finally:
             try:
@@ -233,8 +233,13 @@ class ModelAclGraphManager(ModelCudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
-        zero_desc, zero_plan = self._plan_zero_windows()
-        model = ModelWithContext(model, device_metadata=metadata, zero_window=zero_plan)
+        model = ModelWithContext(model, device_metadata=metadata)
+        zeroer = getattr(self.model_runner, "kv_block_zeroer", None)
+        if self.model_runner.ascend_config.dspark_prepare_next_page is True and isinstance(
+            zeroer, AscendV2KVBlockZeroer
+        ):
+            model.zero_layout = make_zero_layout([z._meta for z in zeroer._zeroers], self.device)
+            self._capturing_target = model
         try:
             with communicator_switch():
                 super().capture(
@@ -251,39 +256,27 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                     lora_capture_hook=lora_capture_hook,
                     progress_bar_desc=progress_bar_desc,
                 )
-            if zero_desc is not None and zero_plan is not None and zero_desc in self.graphs:
-                # Partial captures also hold references to the sentinel and events.
-                self._zero_window_replay = (zero_desc, self.graphs[zero_desc], zero_plan)
-                if zero_plan.is_complete():
-                    logger.info("DSpark zero windows captured: %d/%d", zero_plan.recorded, zero_plan.seen)
-                else:
-                    logger.warning("DSpark zero windows inactive: captured %d projections", zero_plan.seen)
         finally:
+            self._capturing_target = None
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
                 metadata.finish()
 
-
-    def _plan_zero_windows(self) -> tuple[BatchExecutionDescriptor | None, ZeroWindowPlan | None]:
-        self._zero_window_replay = None
-        if self.model_runner.ascend_config.dspark_prepare_next_page is not True:
-            return None, None
-
-        zeroer = getattr(self.model_runner, "kv_block_zeroer", None)
-        candidates = [desc for descs in self._capture_descs.values() for desc in descs if desc.num_tokens == TOKENS]
-        # Capture only when the wrapper can identify this graph by token count.
-        if len(candidates) == 1 and isinstance(zeroer, AscendV2KVBlockZeroer):
-            desc = candidates[0]
+    def _capture_stream(self, desc: BatchExecutionDescriptor):
+        # Upstream calls this with the exact descriptor immediately before capture.
+        target = self._capturing_target
+        if target is not None:
+            target.zero_window = None
             if (
-                desc.cg_mode == CUDAGraphMode.FULL
-                and desc.num_reqs == NUM_REQUESTS
-                and desc.uniform_token_count == TOKENS_PER_REQUEST
+                target.zero_layout is not None
+                and desc.cg_mode == CUDAGraphMode.FULL
+                and desc.uniform_token_count
+                and desc.num_reqs
                 and desc.num_ubatches == 1
                 and not desc.num_active_loras
             ):
-                return desc, ZeroWindowPlan([item._meta for item in zeroer._zeroers], self.device)
-        logger.warning("DSpark zero windows inactive: no unique supported FULL descriptor or zeroer")
-        return None, None
+                target.zero_window = ZeroWindowPlan(target.zero_layout, self.device, desc.num_reqs)
+        return super()._capture_stream(desc)
 
 
 class ModelWithContext(nn.Module):
@@ -292,14 +285,15 @@ class ModelWithContext(nn.Module):
     """
 
     def __init__(
-        self, original_model, is_draft_model=False, is_draft_model_prefill=False, device_metadata=None, zero_window=None
+        self, original_model, is_draft_model=False, is_draft_model_prefill=False, device_metadata=None
     ):
         super().__init__()
         self.original_model = original_model
         self.is_draft_model = is_draft_model
         self.is_draft_model_prefill = is_draft_model_prefill
         self.device_metadata = device_metadata
-        self.zero_window = zero_window
+        self.zero_layout = None
+        self.zero_window = None
 
     def forward(self, *args, **kwargs):
         forward_context = get_forward_context()
@@ -318,10 +312,10 @@ class ModelWithContext(nn.Module):
             if self.device_metadata is not None:
                 self.device_metadata.begin_forward()
             if self.zero_window is not None and _EXTRA_CTX.capturing:
-                input_ids = kwargs.get("input_ids")
-                if input_ids is not None and input_ids.shape[0] == TOKENS:
-                    with self.zero_window.capture():
-                        return self.original_model(*args, **kwargs)
+                plan = get_capture_resource(ZeroWindowPlan, lambda: self.zero_window)
+                self.zero_window = None
+                with plan.capture():
+                    return self.original_model(*args, **kwargs)
             return self.original_model(*args, **kwargs)
         finally:
             # Warmup and actual capture receive separate prepare_attn calls.

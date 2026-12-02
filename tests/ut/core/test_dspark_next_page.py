@@ -176,17 +176,64 @@ def test_additional_config_selects_the_matching_scheduler(monkeypatch, enabled, 
 
 
 @pytest.mark.parametrize(
-    ("mode", "ids", "complete", "failure", "graph_zero", "fallback"),
+    ("mode", "num_reqs", "uniform", "ubatches", "loras", "layout", "eligible"),
     [
-        ("relay", None, True, False, [], None),
-        ("relay", [27, 33], True, False, [27, -1], [33]),
-        ("updatable", [27], True, False, [27, -1], None),
-        ("relay", [27], False, False, [], [27]),
-        ("eager", [27], True, False, [], [27]),
-        ("relay", [27], True, True, [27, -1], [27]),
+        ("FULL", 1, 3, 1, 0, True, True),
+        ("FULL", 9, 5, 1, 0, True, True),
+        ("PIECEWISE", 9, 5, 1, 0, True, False),
+        ("FULL", None, 5, 1, 0, True, False),
+        ("FULL", 9, None, 1, 0, True, False),
+        ("FULL", 9, 5, 2, 0, True, False),
+        ("FULL", 9, 5, 1, 2, True, False),
+        ("FULL", 9, 5, 1, 0, False, False),
     ],
 )
-def test_worker_prepared_page_zero(monkeypatch, mode, ids, complete, failure, graph_zero, fallback):
+def test_capture_selects_zero_plan_for_descriptor(
+    monkeypatch, mode, num_reqs, uniform, ubatches, loras, layout, eligible
+):
+    from vllm_ascend.worker.v2 import aclgraph_utils
+
+    manager = object.__new__(aclgraph_utils.ModelAclGraphManager)
+    manager.device = torch.device("cpu")
+    target = SimpleNamespace(zero_layout=object() if layout else None, zero_window=Mock())
+    manager._capturing_target = target
+    desc = SimpleNamespace(
+        cg_mode=getattr(aclgraph_utils.CUDAGraphMode, mode),
+        num_tokens=(num_reqs or 9) * (uniform or 5),
+        num_reqs=num_reqs,
+        uniform_token_count=uniform,
+        num_ubatches=ubatches,
+        num_active_loras=loras,
+    )
+    constructor = Mock()
+    select_stream = Mock()
+    monkeypatch.setattr(aclgraph_utils, "ZeroWindowPlan", constructor)
+    monkeypatch.setattr(aclgraph_utils.ModelCudaGraphManager, "_capture_stream", lambda self, d: select_stream(d))
+
+    assert manager._capture_stream(desc) is select_stream.return_value
+    select_stream.assert_called_once_with(desc)
+    if eligible:
+        constructor.assert_called_once_with(target.zero_layout, manager.device, num_reqs)
+        assert target.zero_window is constructor.return_value
+    else:
+        constructor.assert_not_called()
+        assert target.zero_window is None
+
+
+@pytest.mark.parametrize(
+    ("mode", "ids", "windows", "capacity", "failure", "use_plan"),
+    [
+        ("relay", [], 13, 8, False, False),
+        ("relay", [27, 33, 41, 58, 65, 72], 13, 8, False, True),
+        ("updatable", [27, 33], 3, 2, False, True),
+        ("relay", [27, 33, 41], 13, 2, False, False),
+        ("relay", [27], 0, 2, False, False),
+        ("other_graph", [27], 13, 2, False, False),
+        ("eager", [27], 13, 2, False, False),
+        ("relay", [27, 33], 13, 2, True, True),
+    ],
+)
+def test_worker_prepared_page_zero(monkeypatch, mode, ids, windows, capacity, failure, use_plan):
     from vllm_ascend.worker.v2 import aclgraph_utils, model_runner
 
     runner = object.__new__(model_runner.NPUModelRunner)
@@ -202,12 +249,12 @@ def test_worker_prepared_page_zero(monkeypatch, mode, ids, complete, failure, gr
     manager.model_runner = runner
     manager.update_stream = Mock()
     manager.vllm_config = runner.vllm_config
-    desc = Mock(num_tokens=32)
-    graph = Mock()
-    plan = Mock()
-    plan.is_complete.return_value = complete
-    manager.graphs = {desc: graph}
-    manager._zero_window_replay = (desc, graph, plan)
+    desc = Mock(num_tokens=24)
+    plan = Mock(num_windows=windows, max_ids=capacity)
+    graph = SimpleNamespace(capture_resources={aclgraph_utils.ZeroWindowPlan: plan})
+    # A graph with the same token count must never use the first graph's plan.
+    other_desc = Mock(num_tokens=24)
+    manager.graphs = {desc: graph, other_desc: SimpleNamespace(capture_resources={})}
 
     monkeypatch.setattr(aclgraph_utils, "set_current_vllm_config", lambda _: nullcontext())
     monkeypatch.setattr(aclgraph_utils, "_get_graph_update_backend", lambda _: None)
@@ -219,6 +266,9 @@ def test_worker_prepared_page_zero(monkeypatch, mode, ids, complete, failure, gr
     monkeypatch.setattr(model_runner.GPUModelRunner, "update_requests", lambda *args: None)
 
     def replay(*args):
+        if use_plan:
+            plan.set_block_ids.assert_called_once_with(ids)
+        plan.clear_block_ids.assert_not_called()
         if failure:
             raise RuntimeError("replay failed")
 
@@ -228,7 +278,7 @@ def test_worker_prepared_page_zero(monkeypatch, mode, ids, complete, failure, gr
     def forward(self, output, **kwargs):
         self.update_requests(output)
         if mode != "eager":
-            manager.run_fullgraph(desc)
+            manager.run_fullgraph(other_desc if mode == "other_graph" else desc)
 
     monkeypatch.setattr(model_runner.GPUModelRunner, "execute_model", forward)
     output = SchedulerOutput.make_empty()
@@ -241,9 +291,14 @@ def test_worker_prepared_page_zero(monkeypatch, mode, ids, complete, failure, gr
     else:
         execute(runner, output)
 
-    assert [call.args[0] for call in plan.block_id.fill_.call_args_list] == graph_zero
-    if fallback:
-        runner.kv_block_zeroer.zero_block_ids.assert_called_once_with(fallback)
+    if use_plan:
+        plan.set_block_ids.assert_called_once_with(ids)
+        plan.clear_block_ids.assert_called_once_with()
+    else:
+        plan.set_block_ids.assert_not_called()
+        plan.clear_block_ids.assert_not_called()
+    if ids and (not use_plan or failure):
+        runner.kv_block_zeroer.zero_block_ids.assert_called_once_with(ids)
     else:
         runner.kv_block_zeroer.zero_block_ids.assert_not_called()
     assert not runner._draft_prepare_ids

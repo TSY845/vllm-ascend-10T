@@ -326,6 +326,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             quant_config=self.quant_config,
             prefix=f"{prefix}.in_proj_qkvbfg_a",
         )
+        self.in_proj_qkvbfg_a.dspark_zero_window = (vllm_config.additional_config or {}).get(
+            "dspark_prepare_next_page"
+        ) is True
 
         self.f_b_proj = column_linear(
             self.head_dim,
