@@ -469,6 +469,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             prefix=f"{prefix}.in_proj_qkvbfg_a",
             **merged_linear_kwargs,
         )
+        self.in_proj_qkvbfg_a.dspark_zero_window = (vllm_config.additional_config or {}).get(
+            "dspark_prepare_next_page"
+        ) is True
 
         self.f_b_proj = column_linear(
             self.head_dim,

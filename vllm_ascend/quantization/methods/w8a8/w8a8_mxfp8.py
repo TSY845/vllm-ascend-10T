@@ -32,6 +32,7 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
+from vllm_ascend.ops.triton.zero_window import before_dspark_projection
 from vllm_ascend.quantization.nz import mxfp8_nz
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import (
@@ -151,6 +152,8 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         if bias is not None and bias.dtype != torch.float32:
             bias = bias.to(torch.float32)
 
+        if getattr(layer, "dspark_zero_window", False):
+            before_dspark_projection()
         output = torch_npu.npu_quant_matmul(
             quantized_x,
             layer.weight,
