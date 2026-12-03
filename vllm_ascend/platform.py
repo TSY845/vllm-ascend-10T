@@ -1799,7 +1799,6 @@ def _setup_worker_and_scheduler(
         if (
             spec is None
             or spec.method != "dspark"
-            or not vllm_config.use_v2_model_runner
             or vllm_config.model_config.hf_text_config.model_type != "glm5_next_text"
             or vllm_config.kv_transfer_config is not None
             or parallel_config.pipeline_parallel_size != 1

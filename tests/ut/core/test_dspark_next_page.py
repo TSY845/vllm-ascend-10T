@@ -152,7 +152,6 @@ def test_additional_config_selects_the_matching_scheduler(monkeypatch, enabled, 
     monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False))
     monkeypatch.setattr(platform, "refresh_block_size", lambda _: None)
     config = SimpleNamespace(
-        use_v2_model_runner=True,
         kv_transfer_config=None,
         cache_config=None,
         speculative_config=SimpleNamespace(method="dspark"),

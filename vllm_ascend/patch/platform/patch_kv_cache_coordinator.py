@@ -227,6 +227,12 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
             )
         self.verify_and_split_kv_cache_groups()
 
+        # The sparse-index kpool scheduler saves recurrent checkpoints at
+        # whole scheduling pages. Retain SWA replay windows at those same
+        # boundaries; a finer tail boundary has no matching KDA checkpoint.
+        if self.tail_pool_alignment > 1:
+            self.enable_partial_hash_hits = False
+
         # Align the WRITE-path mask granularity (reachable_block_mask) with the
         # READ-path hit granularity (find_longest_cache_hit) so SlidingWindowManager
         # only caches blocks that land on a boundary where future cache hits can
