@@ -8,8 +8,10 @@ if(DEEPGEMM_SRC_DIR)
   get_filename_component(deepgemm_SOURCE_DIR "${DEEPGEMM_SRC_DIR}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
 else()
   FetchContent_Declare(deepgemm
-    GIT_REPOSITORY https://github.com/deepseek-ai/DeepGEMM-Ascend.git
-    GIT_TAG fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7  # v0.1.6
+    # DeepGEMM-Ascend v0.1.6 (fd5d22d) plus the fp4xfp4 (W4A4) MegaMoE path and a CANN 9.2.1 /
+    # GCC 11 host build, on branch a4w4.
+    GIT_REPOSITORY https://gitcode.com/TensorSmith/DeepGEMM-Ascend.git
+    GIT_TAG c668d4161aa0d1d2d61b93a69ac23b457503a85e  # a4w4, based on v0.1.6
     GIT_SUBMODULES third-party/deep-jit third-party/magic_enum
     # The dependency's top-level CMakeLists is for IDE indexing.
     SOURCE_SUBDIR __vllm_fetch_only)

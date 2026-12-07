@@ -5,7 +5,12 @@ builds it with the dependency's native Torch extension. The resulting wheel
 contains `vllm_ascend.third_party.deep_gemm`, including the extension and the
 headers needed by the device JIT. The same package is staged in editable builds.
 The pin and CMake target live in
-[`deepgemm.cmake`](../../cmake/external_projects/deepgemm.cmake).
+[`build.cmake`](../../cmake/deepgemm/build.cmake).
+
+The pinned source is a fork of v0.1.6 (`fd5d22d`), branch `a4w4`, that adds the
+`fp4xfp4` (W4A4) MegaMoE path, where the routed Linear1 runs native FP4 x FP4 on
+MXFP4 dispatch activations, and a CANN 9.2.1 / GCC 11 host build. The v0.1.6
+interfaces are unchanged; `mma_type='fp4xfp4'` selects the added path.
 
 Install with `pip install '.[deepgemm]'` or `pip install -e '.[deepgemm]'` from the repository root
 in a supported 950 Torch/CANN build environment. For a local checkout, set
