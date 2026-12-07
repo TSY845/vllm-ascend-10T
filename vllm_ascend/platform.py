@@ -2545,6 +2545,11 @@ def _get_deepseek_v4_variant(model_config: ModelConfig) -> str | None:
     return None
 
 
+# Models besides the DeepSeek V4 family whose MoE layers the DeepGEMM backend serves: their MoE
+# takes output routing weights and applies SwiGLU to MXFP4 routed experts with FP8 shared experts.
+_DEEPGEMM_MEGA_MOE_TEXT_MODEL_TYPES = frozenset({"glm5_next_text"})
+
+
 def _validate_deepgemm_mega_moe(vllm_config: VllmConfig) -> None:
     if not is_deepgemm_mega_moe_requested(vllm_config):
         return
@@ -2555,8 +2560,9 @@ def _validate_deepgemm_mega_moe(vllm_config: VllmConfig) -> None:
     model_config = vllm_config.model_config
     if model_config is None or is_draft_config_context():
         return
-    if _get_deepseek_v4_variant(model_config) is None:
-        raise ValueError("moe_backend='deep_gemm_mega_moe' requires a DeepSeek V4 family model.")
+    text_model_type = getattr(getattr(model_config, "hf_text_config", None), "model_type", None)
+    if _get_deepseek_v4_variant(model_config) is None and text_model_type not in _DEEPGEMM_MEGA_MOE_TEXT_MODEL_TYPES:
+        raise ValueError("moe_backend='deep_gemm_mega_moe' requires a DeepSeek V4 family or GLM-5.3 model.")
     parallel_config = vllm_config.parallel_config
     if parallel_config.tensor_parallel_size != 1 or not parallel_config.enable_expert_parallel:
         raise ValueError("moe_backend='deep_gemm_mega_moe' requires TP1 and --enable-expert-parallel.")

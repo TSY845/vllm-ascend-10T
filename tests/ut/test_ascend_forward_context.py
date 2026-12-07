@@ -337,6 +337,31 @@ def test_select_moe_comm_method_uses_deepgemm_across_mc2_threshold(monkeypatch, 
     assert afc.select_moe_comm_method(tokens, _make_vllm_config()) == MoECommType.FUSED_MC2
 
 
+@pytest.mark.parametrize("draft_quant", [QuantType.W4A8MXFP, QuantType.W4A4MXFP])
+def test_select_moe_comm_method_deepgemm_takes_w4a4_and_w4a8_draft_layers(monkeypatch, draft_quant):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A5,
+        deepgemm_mega_moe=True,
+    )
+    selected = afc.select_moe_comm_method(
+        16, _make_vllm_config(), is_draft_model=True, draft_moe_quant_type=draft_quant
+    )
+    assert selected == MoECommType.FUSED_MC2
+
+
+def test_select_moe_comm_method_deepgemm_skips_unquantized_draft_layers(monkeypatch):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A5,
+        deepgemm_mega_moe=True,
+    )
+    selected = afc.select_moe_comm_method(
+        16, _make_vllm_config(), is_draft_model=True, draft_moe_quant_type=QuantType.NONE
+    )
+    assert selected is not MoECommType.FUSED_MC2
+
+
 @pytest.mark.parametrize(
     ("num_tokens", "expected"),
     [

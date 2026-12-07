@@ -12,7 +12,8 @@ from vllm_ascend.ops.fused_moe import moe_comm_method as comm
 
 
 @pytest.mark.parametrize("ep_size,deepgemm", [(1, False), (8, False), (8, True)])
-def test_model_snapshots_and_layer_lookup_survive_draft_registration(monkeypatch, ep_size, deepgemm):
+@pytest.mark.parametrize("quant_type", [comm.QuantType.W4A8MXFP, comm.QuantType.W4A4MXFP])
+def test_model_snapshots_and_layer_lookup_survive_draft_registration(monkeypatch, ep_size, deepgemm, quant_type):
     monkeypatch.setattr(comm, "_MoECommMethods", {})
     monkeypatch.setattr(comm, "get_ascend_config", lambda: SimpleNamespace(deepgemm_mega_moe=deepgemm))
     for name in (
@@ -28,7 +29,7 @@ def test_model_snapshots_and_layer_lookup_survive_draft_registration(monkeypatch
     target = SimpleNamespace(ep_group=object(), ep_size=ep_size, num_experts=384, num_local_experts=384 // ep_size)
     draft_experts = target.num_experts if deepgemm else 128
     draft = SimpleNamespace(ep_size=ep_size, num_experts=draft_experts, num_local_experts=draft_experts // ep_size)
-    comm.setup_moe_comm_method(target, comm.QuantType.W4A8MXFP)
+    comm.setup_moe_comm_method(target, quant_type)
     target_snapshot = {kind: comm.get_moe_comm_method(kind) for kind in MoECommType}
     comm.setup_moe_comm_method(draft)
     draft_snapshot = {kind: comm.get_moe_comm_method(kind) for kind in MoECommType}
@@ -44,6 +45,35 @@ def test_model_snapshots_and_layer_lookup_survive_draft_registration(monkeypatch
         assert target_snapshot[kind] is comm.get_moe_comm_method(kind, target)
         assert draft_snapshot[kind] is comm.get_moe_comm_method(kind, draft)
         assert target_snapshot[kind] is not draft_snapshot[kind]
+
+
+@pytest.mark.parametrize(
+    ("quant_type", "selected"),
+    [
+        (comm.QuantType.W4A8MXFP, True),
+        (comm.QuantType.W4A4MXFP, True),
+        (comm.QuantType.W8A8MXFP, False),
+        (comm.QuantType.NONE, False),
+    ],
+)
+def test_deepgemm_is_selected_by_the_routed_quant_type(monkeypatch, quant_type, selected):
+    monkeypatch.setattr(comm, "_MoECommMethods", {})
+    monkeypatch.setattr(comm, "get_ascend_config", lambda: SimpleNamespace(deepgemm_mega_moe=True))
+    for name in (
+        "AllGatherCommImpl",
+        "AlltoAllCommImpl",
+        "MC2CommImpl",
+        "FusedMC2CommImpl",
+        "DeepGemmFusedMC2CommImpl",
+    ):
+        monkeypatch.setattr(comm, name, lambda config, name=name: SimpleNamespace(moe_config=config, backend=name))
+    monkeypatch.setattr(comm, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
+    monkeypatch.setattr(comm, "deepgemm_device_supported", lambda _: True)
+    layer = SimpleNamespace(ep_group=object(), ep_size=8, num_experts=384, num_local_experts=48)
+    comm.setup_moe_comm_method(layer, quant_type)
+    expected = "DeepGemmFusedMC2CommImpl" if selected else "FusedMC2CommImpl"
+    assert comm.get_moe_comm_method(MoECommType.FUSED_MC2, layer).backend == expected
+    assert layer.deepgemm_mega_moe is selected
 
 
 def test_deepgemm_uses_common_prepare_execute_finalize_contract(monkeypatch):

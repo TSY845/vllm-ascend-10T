@@ -15,6 +15,7 @@ import torch
 from vllm.model_executor.layers.activation import SiluAndMulWithClamp
 
 from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
+from vllm_ascend.quantization.quant_type import QuantType
 
 
 @pytest.fixture
@@ -50,15 +51,20 @@ def context(backend_module):
     backend.get_tensor_model_parallel_world_size = lambda: 1
     dependency = MagicMock()
     dependency._C.get_dry_run.return_value = False
-    dependency.transform_weights_for_mega_moe.side_effect = lambda a, b: (a, b)
+    dependency.transform_weights_for_mega_moe.side_effect = lambda a, b, **kwargs: (a, b)
 
-    def buffer(group, experts, capacity, topk, hidden, intermediate, num_shared_experts, base=None):
+    def buffer(group, experts, capacity, topk, hidden, intermediate, num_shared_experts, mma_type="fp8xfp4", base=None):
+        # W4A4 packs two FP4 activation values per byte; the shared FP8 experts keep full rows.
+        fp4 = mma_type == "fp4xfp4"
         return SimpleNamespace(
             buffer=torch.empty(1234, dtype=torch.int8),
             base=base,
             num_shared_experts=num_shared_experts,
-            x=torch.empty((capacity, hidden), dtype=torch.float8_e4m3fn),
+            mma_type=mma_type,
+            x=torch.empty((capacity, hidden // 2 if fp4 else hidden), dtype=torch.int8 if fp4 else torch.float8_e4m3fn),
             x_sf=torch.empty((capacity, hidden // 64), dtype=torch.int16),
+            shared_l1_acts=torch.empty((capacity, hidden), dtype=torch.float8_e4m3fn),
+            shared_l1_acts_sf=torch.empty((capacity, hidden // 64), dtype=torch.int16),
             topk_idx=torch.empty((capacity, topk), dtype=torch.int64),
             topk_weights=torch.empty((capacity, topk), dtype=torch.float32),
         )
@@ -117,7 +123,7 @@ def test_selecting_mega_moe_requires_upgraded_native_extension(backend_module):
     loader.assert_not_called()
 
 
-def layer(experts=384, topk=6, ep_size=8):
+def layer(experts=384, topk=6, ep_size=8, quant_type=QuantType.W4A8MXFP):
     local = experts // ep_size
     result = torch.nn.Module()
     result.moe_config = SimpleNamespace(
@@ -128,6 +134,7 @@ def layer(experts=384, topk=6, ep_size=8):
         experts_per_token=topk,
         swiglu_limit=10.0,
     )
+    result.quant_type = quant_type
     result.router = None
     result.apply_router_weight_on_input = False
     for name, shape in {
@@ -227,12 +234,12 @@ def test_strided_checkpoint_weights_and_scales_pack_identically(context):
         torch.testing.assert_close(pair[1].view(torch.uint8), original[prefix + "_weight_scale"])
 
 
-@pytest.mark.parametrize("mode", ["model", "tp", "eplb", "input_weight", "activation", "lora"])
+@pytest.mark.parametrize("mode", ["quant_type", "tp", "eplb", "input_weight", "activation", "lora"])
 def test_unsupported_config_fails_before_weight_conversion(context, mode):
     backend, config, group, dependency = context
     item = layer()
-    if mode == "model":
-        config.model_config.hf_text_config.model_type = "other"
+    if mode == "quant_type":
+        item.quant_type = QuantType.W8A8
     if mode == "tp":
         backend.get_tensor_model_parallel_world_size = lambda: 2
     if mode == "eplb":
@@ -252,12 +259,67 @@ def test_unsupported_config_fails_before_weight_conversion(context, mode):
     dependency.transform_weights_for_mega_moe.assert_not_called()
 
 
-@pytest.mark.parametrize("model_type", ["deepseek_v4", "deepseek_v41", "deepseek_v41_text"])
-def test_v4_family_uses_same_kernel(context, model_type):
+@pytest.mark.parametrize("model_type", ["deepseek_v4", "deepseek_v41", "deepseek_v41_text", "glm5_next_text", "other"])
+def test_model_type_does_not_select_the_backend(context, model_type):
+    # The routed quant type decides; model support is validated when the engine starts.
     backend, config, _, dependency = context
     config.model_config.hf_text_config.model_type = model_type
     backend.DeepGemmExperts(layer())
     dependency.fp8_fp4_mega_moe.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("quant_type", "mma_type", "activation_columns"),
+    [(QuantType.W4A8MXFP, "fp8xfp4", 256), (QuantType.W4A4MXFP, "fp4xfp4", 128)],
+)
+def test_routed_quant_type_selects_the_mma_type(context, quant_type, mma_type, activation_columns):
+    backend, _, _, dependency = context
+    adapter = backend.DeepGemmExperts(layer(quant_type=quant_type))
+    assert adapter.mma_type == mma_type
+    assert adapter.input_acts.shape == (128, activation_columns)
+    assert dependency.transform_weights_for_mega_moe.call_args.kwargs["mma_type"] == mma_type
+    assert dependency.SymmBuffer.call_args.kwargs["mma_type"] == mma_type
+    assert dependency.fp8_fp4_mega_moe.call_args.kwargs["mma_type"] == mma_type
+
+
+def test_w4a4_and_w4a8_layers_keep_separate_symmetric_buffers(context):
+    backend, _, _, dependency = context
+    w4a8 = backend.DeepGemmExperts(layer())
+    w4a4 = backend.DeepGemmExperts(layer(quant_type=QuantType.W4A4MXFP))
+    assert w4a4.buffer is not w4a8.buffer
+    assert w4a4.buffer.base is w4a8.buffer
+    assert dependency.SymmBuffer.call_count == 2
+
+
+def test_shared_fp8_views_are_borrowed_only_for_w4a4(context):
+    backend, config, _, _ = context
+    routed = backend.DeepGemmExperts(layer(quant_type=QuantType.W4A4MXFP))
+    assert routed.shared_acts is None and routed.shared_scale is None
+    config.model_config.hf_text_config.n_shared_experts = 1
+    fused_item, fused_shared = layer(quant_type=QuantType.W4A4MXFP), shared_module()
+    fused_item._deepgemm_mega_moe_shared_experts = weakref.ref(fused_shared)
+    fused = backend.DeepGemmExperts(fused_item)
+    assert fused.shared_acts.data_ptr() == fused.buffer.shared_l1_acts.data_ptr()
+    assert fused.shared_scale.data_ptr() == fused.buffer.shared_l1_acts_sf.data_ptr()
+    w4a8_item, w4a8_shared = layer(), shared_module()
+    w4a8_item._deepgemm_mega_moe_shared_experts = weakref.ref(w4a8_shared)
+    w4a8 = backend.DeepGemmExperts(w4a8_item)
+    assert w4a8.shared_acts is None and w4a8.shared_scale is None
+
+
+def test_mx_scale_pairs_keep_k_order_in_the_low_byte(backend_module):
+    scale = torch.tensor([[3, 5, 9, 13]], dtype=torch.uint8)
+    pairs = backend_module._mx_scale_pairs(scale, 1)
+    assert pairs.dtype == torch.int16 and pairs.shape == (1, 2)
+    assert pairs.view(torch.uint8).tolist() == [[3, 5, 9, 13]]
+    # The [rows, hidden // 64, 2] layout carries the same bytes.
+    assert torch.equal(backend_module._mx_scale_pairs(scale.reshape(1, 2, 2), 1), pairs)
+
+
+def test_w4a4_declines_the_mxfp8_handoff(context):
+    backend, _, _, _ = context
+    adapter = backend.DeepGemmExperts(layer(quant_type=QuantType.W4A4MXFP))
+    assert adapter.mx_activation_output(torch.ones((2, 256), dtype=torch.bfloat16)) is None
 
 
 @pytest.mark.parametrize(
@@ -418,6 +480,61 @@ def test_apply_fuses_shared_once_and_scales_only_routed_weights(context, scaling
     assert kwargs["shared_l2_weights"] is adapter.shared_l2_weights
     shared.layer.forward.assert_not_called()
     dependency.fp8_fp4_mega_moe.assert_called_once()
+
+
+@pytest.mark.parametrize("shared_count", [0, 1])
+def test_w4a4_apply_dispatches_mxfp4_and_quantizes_shared_fp8_only_when_present(context, shared_count):
+    backend, config, _, dependency = context
+    config.model_config.hf_text_config.n_shared_experts = shared_count
+    item = layer(quant_type=QuantType.W4A4MXFP)
+    if shared_count:
+        shared = shared_module()
+        item._deepgemm_mega_moe_shared_experts = weakref.ref(shared)
+    adapter = backend.DeepGemmExperts(item)
+    dependency.fp8_fp4_mega_moe.reset_mock()
+    weights = torch.full((2, 6), 0.25)
+    indices = torch.tensor([[0, 48, 96, 144, 192, 240]] * 2, dtype=torch.int32)
+    x = torch.ones((2, 256), dtype=torch.bfloat16)
+    fp4_codes = torch.full((2, 128), 0x23, dtype=torch.uint8)
+    fp8_codes = torch.full((2, 256), 0x38, dtype=torch.uint8)
+    fp4_scales = torch.arange(16, dtype=torch.uint8).reshape(2, 8) + 120
+    fp8_scales = torch.arange(16, dtype=torch.uint8).reshape(2, 8) + 124
+    result_module = SimpleNamespace(FusedExpertsResult=lambda **kwargs: SimpleNamespace(**kwargs))
+
+    def dynamic_quant(value, *, axis, dst_type, block_size, round_mode):
+        assert value is x and (axis, block_size, round_mode) == (-1, 32, "rint")
+        is_fp4 = dst_type == backend.torch_npu.float4_e2m1fn_x2
+        return (fp4_codes, fp4_scales) if is_fp4 else (fp8_codes, fp8_scales)
+
+    with (
+        patch.object(
+            torch,
+            "npu",
+            SimpleNamespace(current_stream=lambda: SimpleNamespace(record_event=lambda: object())),
+            create=True,
+        ),
+        patch.object(backend.torch_npu, "npu_dynamic_mx_quant", side_effect=dynamic_quant) as quant,
+        patch.object(torch.ops._C_ascend, "dynamic_mx_quant_out", create=True) as quant_out,
+        patch.dict(sys.modules, {"vllm_ascend.ops.fused_moe.moe_comm_method": result_module}),
+    ):
+        adapter.apply(item, x, weights, indices)
+    expected_dst_types = [backend.torch_npu.float4_e2m1fn_x2]
+    if shared_count:
+        expected_dst_types.append(torch.float8_e4m3fn)
+    assert [c.kwargs["dst_type"] for c in quant.call_args_list] == expected_dst_types
+    quant_out.assert_not_called()
+    assert torch.equal(adapter.buffer.x[:2].view(torch.uint8), fp4_codes)
+    assert torch.equal(adapter.buffer.x_sf[:2].view(torch.uint8), fp4_scales)
+    assert torch.equal(adapter.buffer.topk_weights[:2], weights)
+    assert torch.equal(adapter.buffer.topk_idx[:2], indices)
+    if shared_count:
+        assert torch.equal(adapter.buffer.shared_l1_acts[:2].view(torch.uint8), fp8_codes)
+        assert torch.equal(adapter.buffer.shared_l1_acts_sf[:2].view(torch.uint8), fp8_scales)
+    else:
+        assert adapter.shared_acts is None and adapter.shared_scale is None
+    kwargs = dependency.fp8_fp4_mega_moe.call_args.kwargs
+    assert kwargs["mma_type"] == "fp4xfp4"
+    assert (kwargs["shared_l1_weights"] is not None) is bool(shared_count)
 
 
 @pytest.mark.parametrize("low_latency", [None, False, True])

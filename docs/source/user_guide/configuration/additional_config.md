@@ -14,8 +14,11 @@ Starting from [PR #9064](https://github.com/vllm-project/vllm-ascend/pull/9064),
 
 ## DeepGEMM MegaMoE
 
-On Ascend 950 (A5), select the DeepGEMM backend for DeepSeek V4 family
-checkpoints with routed MXFP4 experts. Use TP1, linear expert placement,
+On Ascend 950 (A5), select the DeepGEMM backend for DeepSeek V4 family and
+GLM-5.3 checkpoints with routed MXFP4 experts. The routed experts can be
+quantized `W4A8_MXFP` (MXFP8 dispatch activations) or `W4A4_MXFP` (MXFP4
+dispatch activations and a native FP4 x FP4 first grouped matmul); shared
+experts must be `W8A8_MXFP8` or absent. Use TP1, linear expert placement,
 and at least two expert-parallel ranks.
 
 ```bash
@@ -27,9 +30,10 @@ This selects fused MC2 mode 3 automatically. If you specify
 incompatible with this backend. If an EP rank reports a positive Cube-core
 count other than 32, the worker uses the standard mode-3 backend.
 
-Use the bundled November (v0.1.6) DeepGEMM-Ascend build for A5. For independent
-testing, apply the shared DeepGEMM build change first and rebuild the vLLM Ascend
-native extension from the resulting checkout. Install the optional runtime dependency
+Use the bundled DeepGEMM-Ascend build for A5. It is v0.1.6 plus the `fp4xfp4`
+(W4A4) MegaMoE path from the fork pinned in `cmake/deepgemm/build.cmake`.
+For a local DeepGEMM checkout, set `DEEPGEMM_SRC_DIR` to its path before
+building the vLLM Ascend native extension. Install the optional runtime dependency
 with `pip install 'vllm-ascend[deepgemm]'`.
 With the November DeepGEMM release, `deepgemm_mega_moe_low_latency` in
 `--additional-config` can be omitted for automatic selection, or set to

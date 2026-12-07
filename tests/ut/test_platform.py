@@ -173,10 +173,22 @@ def test_dcp_kv_transfer_validates_explicit_and_legacy_interleave(
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A3, AscendDeviceType.A5])
-def test_deepgemm_backend_hardware_guard(device):
+@pytest.mark.parametrize(
+    ("model_type", "text_model_type", "accepted"),
+    [
+        ("deepseek_v4", None, True),
+        ("glm5_next", "glm5_next_text", True),
+        ("glm5_next", None, False),
+        ("other", None, False),
+    ],
+)
+def test_deepgemm_backend_hardware_guard(device, model_type, text_model_type, accepted):
     config = SimpleNamespace(
         kernel_config=KernelConfig(moe_backend="deep_gemm_mega_moe"),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v4", n_routed_experts=256)),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type=model_type, n_routed_experts=256),
+            hf_text_config=None if text_model_type is None else SimpleNamespace(model_type=text_model_type),
+        ),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1,
             enable_expert_parallel=True,
@@ -187,6 +199,9 @@ def test_deepgemm_backend_hardware_guard(device):
     with patch("vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(device)):
         if device == AscendDeviceType.A3:
             with pytest.raises(ValueError, match="Ascend 950"):
+                _validate_deepgemm_mega_moe(config)
+        elif not accepted:
+            with pytest.raises(ValueError, match="requires a DeepSeek V4 family or GLM-5.3 model"):
                 _validate_deepgemm_mega_moe(config)
         else:
             _validate_deepgemm_mega_moe(config)

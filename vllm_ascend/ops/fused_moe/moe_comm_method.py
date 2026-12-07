@@ -46,7 +46,7 @@ from vllm_ascend.ops.fused_moe.token_dispatcher import (
     TokenDispatcherWithAllGather,
     TokenDispatcherWithMC2,
 )
-from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.quantization.quant_type import DEEPGEMM_MEGA_MOE_MMA_TYPES, QuantType
 
 _MoECommMethods: dict[tuple[MoECommType | None, tuple[int, ...]], MoECommMethod] = {}
 
@@ -70,7 +70,7 @@ def setup_moe_comm_method(moe_config, quant_type=QuantType.NONE):
     # The weight loader and the model's communication snapshot must agree per layer.
     moe_config.deepgemm_mega_moe = (
         moe_config.ep_size > 1
-        and quant_type == QuantType.W4A8MXFP
+        and quant_type in DEEPGEMM_MEGA_MOE_MMA_TYPES
         and get_ascend_config().deepgemm_mega_moe
         and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
         and deepgemm_device_supported(moe_config.ep_group)
