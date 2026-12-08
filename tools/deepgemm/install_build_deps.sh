@@ -3,16 +3,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 # Shared build prerequisites for A5 images and CI; compiler selection stays local
 # to tools/deepgemm/build.py rather than changing the framework's default.
+# The host C++20 compiler is required even when the CANN HCC cross compiler is
+# installed: the HCC toolchain is not a supported host compiler for the pinned
+# DeepGEMM sources.
 set -euo pipefail
 
 # shellcheck source=/dev/null
 source /etc/os-release
-sdk_compiler="${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}/tools/hcc/bin/aarch64-target-linux-gnu-g++"
-have_sdk_compiler() { [[ $(uname -m) == aarch64 && -x "$sdk_compiler" ]]; }
 case "$ID" in
     ubuntu)
         apt-get update -y
-        if [[ -z "${CXX:-}" ]] && ! have_sdk_compiler && ! command -v g++-14 >/dev/null && ! command -v g++-13 >/dev/null; then
+        if [[ -z "${CXX:-}" ]] && ! command -v g++-14 >/dev/null && ! command -v g++-13 >/dev/null; then
             apt-get install -y --no-install-recommends software-properties-common gpg-agent
             add-apt-repository -y ppa:ubuntu-toolchain-r/test
             apt-get update -y
@@ -21,7 +22,7 @@ case "$ID" in
         apt-get install -y --no-install-recommends libdw-dev
         ;;
     openEuler|openeuler)
-        if have_sdk_compiler || [[ -n "${CXX:-}" ]]; then
+        if [[ -n "${CXX:-}" ]]; then
             yum install -y elfutils-devel
         else
             yum install -y gcc-toolset-14-gcc-c++ gcc-toolset-14-libgcc elfutils-devel
