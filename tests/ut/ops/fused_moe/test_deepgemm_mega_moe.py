@@ -307,15 +307,6 @@ def test_shared_fp8_views_are_borrowed_only_for_w4a4(context):
     assert w4a8.shared_acts is None and w4a8.shared_scale is None
 
 
-def test_mx_scale_pairs_keep_k_order_in_the_low_byte(backend_module):
-    scale = torch.tensor([[3, 5, 9, 13]], dtype=torch.uint8)
-    pairs = backend_module._mx_scale_pairs(scale, 1)
-    assert pairs.dtype == torch.int16 and pairs.shape == (1, 2)
-    assert pairs.view(torch.uint8).tolist() == [[3, 5, 9, 13]]
-    # The [rows, hidden // 64, 2] layout carries the same bytes.
-    assert torch.equal(backend_module._mx_scale_pairs(scale.reshape(1, 2, 2), 1), pairs)
-
-
 def test_w4a4_declines_the_mxfp8_handoff(context):
     backend, _, _, _ = context
     adapter = backend.DeepGemmExperts(layer(quant_type=QuantType.W4A4MXFP))
@@ -458,7 +449,8 @@ def test_apply_fuses_shared_once_and_scales_only_routed_weights(context, scaling
     result_module = SimpleNamespace(FusedExpertsResult=lambda **kwargs: SimpleNamespace(**kwargs))
     dependency.fp8_fp4_mega_moe.side_effect = lambda out, *args, **kwargs: out.fill_(2)
 
-    def quant_out(value, out, scale):
+    def quant_out(value, out, scale, dst_type):
+        assert dst_type == 36
         assert out.data_ptr() == adapter.buffer.x.data_ptr()
         assert scale.data_ptr() == adapter.buffer.x_sf.data_ptr()
         out.copy_(quantized)
@@ -483,7 +475,7 @@ def test_apply_fuses_shared_once_and_scales_only_routed_weights(context, scaling
 
 
 @pytest.mark.parametrize("shared_count", [0, 1])
-def test_w4a4_apply_dispatches_mxfp4_and_quantizes_shared_fp8_only_when_present(context, shared_count):
+def test_w4a4_apply_quantizes_mxfp4_and_shared_mxfp8_into_symmetric_buffer(context, shared_count):
     backend, config, _, dependency = context
     config.model_config.hf_text_config.n_shared_experts = shared_count
     item = layer(quant_type=QuantType.W4A4MXFP)
@@ -497,14 +489,17 @@ def test_w4a4_apply_dispatches_mxfp4_and_quantizes_shared_fp8_only_when_present(
     x = torch.ones((2, 256), dtype=torch.bfloat16)
     fp4_codes = torch.full((2, 128), 0x23, dtype=torch.uint8)
     fp8_codes = torch.full((2, 256), 0x38, dtype=torch.uint8)
-    fp4_scales = torch.arange(16, dtype=torch.uint8).reshape(2, 8) + 120
-    fp8_scales = torch.arange(16, dtype=torch.uint8).reshape(2, 8) + 124
+    fp4_scales = torch.arange(16, dtype=torch.uint8).reshape(2, 4, 2) + 120
+    fp8_scales = torch.arange(16, dtype=torch.uint8).reshape(2, 4, 2) + 124
     result_module = SimpleNamespace(FusedExpertsResult=lambda **kwargs: SimpleNamespace(**kwargs))
+    calls = []
 
-    def dynamic_quant(value, *, axis, dst_type, block_size, round_mode):
-        assert value is x and (axis, block_size, round_mode) == (-1, 32, "rint")
-        is_fp4 = dst_type == backend.torch_npu.float4_e2m1fn_x2
-        return (fp4_codes, fp4_scales) if is_fp4 else (fp8_codes, fp8_scales)
+    def quant_out(value, out, scale, dst_type):
+        assert value is x
+        calls.append((dst_type, out.data_ptr(), scale.data_ptr(), tuple(scale.shape), scale.dtype))
+        is_fp4 = dst_type == backend._MX_QUANT_DST_FP4
+        out.view(torch.uint8).copy_(fp4_codes if is_fp4 else fp8_codes)
+        scale.view(torch.uint8).copy_(fp4_scales if is_fp4 else fp8_scales)
 
     with (
         patch.object(
@@ -513,23 +508,29 @@ def test_w4a4_apply_dispatches_mxfp4_and_quantizes_shared_fp8_only_when_present(
             SimpleNamespace(current_stream=lambda: SimpleNamespace(record_event=lambda: object())),
             create=True,
         ),
-        patch.object(backend.torch_npu, "npu_dynamic_mx_quant", side_effect=dynamic_quant) as quant,
-        patch.object(torch.ops._C_ascend, "dynamic_mx_quant_out", create=True) as quant_out,
+        patch.object(torch.ops._C_ascend, "dynamic_mx_quant_out", side_effect=quant_out, create=True),
         patch.dict(sys.modules, {"vllm_ascend.ops.fused_moe.moe_comm_method": result_module}),
     ):
         adapter.apply(item, x, weights, indices)
-    expected_dst_types = [backend.torch_npu.float4_e2m1fn_x2]
+
+    expected = [(backend._MX_QUANT_DST_FP4, adapter.buffer.x.data_ptr(), adapter.buffer.x_sf.data_ptr())]
     if shared_count:
-        expected_dst_types.append(torch.float8_e4m3fn)
-    assert [c.kwargs["dst_type"] for c in quant.call_args_list] == expected_dst_types
-    quant_out.assert_not_called()
+        expected.append(
+            (
+                backend._MX_QUANT_DST_FP8,
+                adapter.buffer.shared_l1_acts.data_ptr(),
+                adapter.buffer.shared_l1_acts_sf.data_ptr(),
+            )
+        )
+    assert [(dst, out, scale) for dst, out, scale, _, _ in calls] == expected
+    assert all(shape == (2, 4, 2) and dtype == torch.uint8 for _, _, _, shape, dtype in calls)
     assert torch.equal(adapter.buffer.x[:2].view(torch.uint8), fp4_codes)
-    assert torch.equal(adapter.buffer.x_sf[:2].view(torch.uint8), fp4_scales)
+    assert torch.equal(adapter.buffer.x_sf[:2].view(torch.uint8).reshape(2, 4, 2), fp4_scales)
     assert torch.equal(adapter.buffer.topk_weights[:2], weights)
     assert torch.equal(adapter.buffer.topk_idx[:2], indices)
     if shared_count:
         assert torch.equal(adapter.buffer.shared_l1_acts[:2].view(torch.uint8), fp8_codes)
-        assert torch.equal(adapter.buffer.shared_l1_acts_sf[:2].view(torch.uint8), fp8_scales)
+        assert torch.equal(adapter.buffer.shared_l1_acts_sf[:2].view(torch.uint8).reshape(2, 4, 2), fp8_scales)
     else:
         assert adapter.shared_acts is None and adapter.shared_scale is None
     kwargs = dependency.fp8_fp4_mega_moe.call_args.kwargs
@@ -795,7 +796,8 @@ def test_large_prefill_does_not_synchronize_host(context, tokens):
     dependency.fp8_fp4_mega_moe.reset_mock()
     stream = MagicMock()
 
-    def quant(x, out, scale):
+    def quant(x, out, scale, dst_type):
+        assert dst_type == 36
         out.copy_(x.to(torch.float8_e4m3fn))
         scale.view(torch.uint8).fill_(127)
 

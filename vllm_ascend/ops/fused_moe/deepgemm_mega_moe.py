@@ -13,7 +13,6 @@ shared FP8 experts then read their own FP8 copy of the same tokens.
 """
 
 import torch
-import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.logger import logger
@@ -25,10 +24,11 @@ from vllm_ascend.quantization.quant_type import DEEPGEMM_MEGA_MOE_MMA_TYPES
 # The pinned kernel launches this many Cube blocks and waits for all of them.
 _DEEPGEMM_CUBE_CORES = 32
 
-_MX_QUANT_AXIS = -1
-_MX_QUANT_BLOCK_SIZE = 32
-# Same rounding as the kernel's FP8 quantization op; MXFP8 only supports RINT.
-_MX_QUANT_ROUND_MODE = "rint"
+# The native ``dynamic_mx_quant_out`` binding fixes axis=-1, block_size=32 and
+# round_mode="rint" (the kernel's FP8 convention); only the destination dtype is
+# selected here.
+_MX_QUANT_DST_FP8 = 36  # ACL_FLOAT8_E4M3FN
+_MX_QUANT_DST_FP4 = 40  # ACL_FLOAT4_E2M1; the output is a packed [rows, hidden / 2] byte view
 
 
 def _is_same_view(candidate: torch.Tensor, target: torch.Tensor) -> bool:
@@ -39,14 +39,6 @@ def _is_same_view(candidate: torch.Tensor, target: torch.Tensor) -> bool:
         and candidate.stride() == target.stride()
         and candidate.data_ptr() == target.data_ptr()
     )
-
-
-def _mx_scale_pairs(scale: torch.Tensor, count: int) -> torch.Tensor:
-    """View ``[count, hidden // 32]`` E8M0 scale bytes as ``[count, hidden // 64]`` int16 pairs.
-
-    The kernel reads one int16 per 64 elements; the low byte scales elements ``k .. k + 31``.
-    """
-    return scale.view(torch.uint8).reshape(count, -1).view(torch.int16)
 
 
 def load_deepgemm():
@@ -348,34 +340,31 @@ class DeepGemmExperts:
 
     def _quantize_activation(self, x, count):
         """Quantize this rank's rows into the symmetric input region."""
+        scale_cols = self.hidden // 64
         if self.mma_type == "fp8xfp4":
             # The CANN binding reinterprets the scale bytes as E8M0.
-            scale_bytes = self.input_scale[:count].view(torch.uint8).view(count, self.hidden // 64, 2)
-            torch.ops._C_ascend.dynamic_mx_quant_out(x, self.input_acts[:count], scale_bytes)
+            scale_bytes = self.input_scale[:count].view(torch.uint8).view(count, scale_cols, 2)
+            torch.ops._C_ascend.dynamic_mx_quant_out(
+                x, self.input_acts[:count], scale_bytes, _MX_QUANT_DST_FP8
+            )
             return
         # W4A4 quantizes twice: MXFP4 for the routed Linear1, MXFP8 for the shared FP8
-        # experts, which cannot read the packed rows. The dynamic quantizer allocates
-        # its outputs, so both copies land in the symmetric buffer by copy.
-        acts, scale = torch_npu.npu_dynamic_mx_quant(
+        # experts, which cannot read the packed rows. Both write straight into the
+        # symmetric input region; the binding reinterprets the raw bytes (packed FP4
+        # rows and E8M0 scales) only at the ACLNN boundary.
+        torch.ops._C_ascend.dynamic_mx_quant_out(
             x,
-            axis=_MX_QUANT_AXIS,
-            dst_type=torch_npu.float4_e2m1fn_x2,
-            block_size=_MX_QUANT_BLOCK_SIZE,
-            round_mode=_MX_QUANT_ROUND_MODE,
+            self.input_acts[:count],
+            self.input_scale[:count].view(torch.uint8).view(count, scale_cols, 2),
+            _MX_QUANT_DST_FP4,
         )
-        acts = acts if acts.dtype == torch.uint8 else acts.view(torch.uint8)
-        self.input_acts[:count].copy_(acts.view(self.input_acts.dtype))
-        self.input_scale[:count].copy_(_mx_scale_pairs(scale, count))
         if self.shared_acts is not None:
-            shared_acts, shared_scale = torch_npu.npu_dynamic_mx_quant(
+            torch.ops._C_ascend.dynamic_mx_quant_out(
                 x,
-                axis=_MX_QUANT_AXIS,
-                dst_type=torch.float8_e4m3fn,
-                block_size=_MX_QUANT_BLOCK_SIZE,
-                round_mode=_MX_QUANT_ROUND_MODE,
+                self.shared_acts[:count],
+                self.shared_scale[:count].view(torch.uint8).view(count, scale_cols, 2),
+                _MX_QUANT_DST_FP8,
             )
-            self.shared_acts[:count].copy_(shared_acts.view(self.shared_acts.dtype))
-            self.shared_scale[:count].copy_(_mx_scale_pairs(shared_scale, count))
 
     def apply(self, layer, x, topk_weights, topk_ids, *, gate=None, prequantized_mx=None):
         from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
